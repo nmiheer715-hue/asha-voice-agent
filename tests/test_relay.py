@@ -10,7 +10,7 @@ from urllib.parse import quote
 import pytest
 from fastapi.testclient import TestClient
 
-from app import alerts, llm, main, profiles, telephony
+from app import alerts, judge, llm, main, profiles, telephony
 
 FAMILY = "+15550001111"
 ELDER = "+919800000000"
@@ -55,8 +55,10 @@ def sent(monkeypatch, tmp_path):
     monkeypatch.setattr(telephony, "place_call",
                         lambda to, url, **kw: log["calls"].append((to, url, kw)) or f"CAout{len(log['calls'])}")
     monkeypatch.setattr(telephony, "update_call", lambda sid, tw: log["updates"].append((sid, tw)))
-    for registry in (main.SESSIONS, main.ESCALATIONS, main._missed_sids):
+    for registry in (main.SESSIONS, main.ESCALATIONS, main._missed_sids, judge.TRIALS):
         registry.clear()
+    monkeypatch.setattr(judge, "PUBLIC_URL", "https://x.test")
+    monkeypatch.setattr(judge, "JUDGE_CODE", "letmein")
     return log
 
 
@@ -317,3 +319,144 @@ def test_weekly_trend_and_repeat_flag(sent, with_family):
     assert alerts.trend(p.elder_name) == (
         "Last 7 days: 2 check-ins, medicines missed once, dizziness mentioned twice, 1 unanswered call."
     )
+
+
+# --- Week 4: judge mode, slow or failing Claude, silence, saved retries -------
+
+def try_form(**overrides):
+    form = {"phone": "(415) 555-0100", "family_phone": "", "code": "letmein", "consent": "yes", "website": ""}
+    form.update(overrides)
+    return form
+
+
+def test_judge_page_closed_without_code(monkeypatch):
+    monkeypatch.setattr(judge, "JUDGE_CODE", "")
+    client = TestClient(main.app)
+    assert client.get("/try").status_code == 503
+    assert client.post("/try", data=try_form()).status_code == 503
+
+
+def test_judge_call_uses_demo_persona(monkeypatch, sent):
+    flag = llm.ToolCall("t1", "flag_red_alert",
+                        {"category": "fall", "severity": "high", "summary": "She fell."})
+    fake = script(([], [flag]), (["Ramesh ", "has been told."], []))
+    monkeypatch.setattr(llm, "stream_step", fake)
+    with TestClient(main.app) as client:
+        assert "Kamala ji, 74" in client.get("/try").text
+        r = client.post("/try", data=try_form())
+        assert r.status_code == 200 and "Calling you now" in r.text
+        to, url, kw = sent["calls"][0]
+        assert to == "+14155550100" and url == "https://x.test/voice" and kw["time_limit"] == 300
+        persona = judge.TRIALS["CAout1"]
+        assert persona.family_phone == "+14155550100" and persona.family_call is False
+        # The persona arrives with a sample week, so the trend text has something to show.
+        assert alerts.trend(persona.log_key).startswith("Last 7 days: 3 check-ins, medicines missed once")
+        with client.websocket_connect("/ws") as ws:
+            ws.send_text(json.dumps({"type": "setup", "callSid": "CAout1", "from": "+1", "to": "+14155550100"}))
+            ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "I fell", "last": True}))
+            read_until_last(ws)
+    assert len(sent["calls"]) == 1  # one phone only: Ramesh is texted, not phoned
+    assert sent["sms"][0][0] == "+14155550100"
+    assert "only one phone" in fake.calls[1][-1]["content"][0]["content"]
+
+
+def test_judge_call_with_second_phone_rings_it(monkeypatch, sent):
+    with TestClient(main.app) as client:
+        client.post("/try", data=try_form(family_phone="+1 212 555 0199"))
+    persona = judge.TRIALS["CAout1"]
+    assert persona.family_phone == "+12125550199" and persona.family_call is True
+
+
+@pytest.mark.parametrize("overrides, status, text", [
+    ({"code": "nope"}, 403, "access code"),
+    ({"consent": ""}, 400, "consent"),
+    ({"phone": "+44 20 7946 0000"}, 400, "can only call numbers starting with +1"),
+    ({"phone": "+1 900 555 0100"}, 400, "cannot be called"),
+    ({"phone": "12345"}, 400, "full phone number"),
+    ({"family_phone": "(415) 555-0100"}, 400, "different number"),
+    ({"website": "http://spam"}, 400, "went wrong"),
+])
+def test_judge_rejects_bad_requests(sent, overrides, status, text):
+    r = TestClient(main.app).post("/try", data=try_form(**overrides))
+    assert r.status_code == status and text in r.text
+    assert sent["calls"] == []
+
+
+def test_judge_rate_limits(monkeypatch, sent):
+    client = TestClient(main.app)
+    assert client.post("/try", data=try_form()).status_code == 200
+    again = client.post("/try", data=try_form())
+    assert again.status_code == 429 and "two minutes" in again.text
+    monkeypatch.setattr(judge, "DAILY_CAP", 1)
+    other = client.post("/try", data=try_form(phone="+1 646 555 0123"))
+    assert other.status_code == 429 and "call limit" in other.text
+    assert len(sent["calls"]) == 1
+
+
+def test_slow_claude_gets_a_filler(monkeypatch):
+    monkeypatch.setattr(main, "FILLER_SECONDS", 0.05)
+
+    async def slow(system, messages):
+        await asyncio.sleep(0.4)
+        yield "Fine, thank you."
+        yield llm.StepDone(content=[text_block("Fine, thank you.")], stop_reason="end_turn")
+
+    monkeypatch.setattr(llm, "stream_step", slow)
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hello", "last": True}))
+        tokens = [m["token"] for m in read_until_last(ws)]
+    assert tokens[0] == "One moment. " and "Fine, thank you." in tokens
+
+
+def test_failing_claude_retries_then_hangs_up_and_texts_family(monkeypatch, sent, with_family):
+    monkeypatch.setattr(main, "LLM_TIMEOUT", 0.1)
+    monkeypatch.setattr(main, "FILLER_SECONDS", 10)
+
+    async def stuck(system, messages):
+        await asyncio.sleep(5)
+        yield "never"
+
+    monkeypatch.setattr(llm, "stream_step", stuck)
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hello", "last": True}))
+        assert read_until_last(ws)[-1]["token"] == main.LINES["en-IN"]["retry"]
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hello?", "last": True}))
+        assert read_until_last(ws)[-1]["token"] == main.FALLBACK_LINE
+        end = json.loads(ws.receive_text())
+    assert json.loads(end["handoffData"])["reason"] == "technical problem"
+    wait_for(lambda: sent["sms"])
+    assert "cut short by a technical problem" in sent["sms"][0][1]
+
+
+def test_silence_nudges_then_escalates(monkeypatch, sent, with_family):
+    monkeypatch.setattr(main, "SILENCE_SECONDS", 0.05)
+    fake = script((["How ", "did you sleep?"], []), (["Oh, ", "you're back."], []))
+    monkeypatch.setattr(llm, "stream_step", fake)
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA5", "from": "+1", "to": ELDER}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "I'm fine", "last": True}))
+        read_until_last(ws)
+        lines = [read_until_last(ws)[-1]["token"] for _ in range(3)]
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Sorry, I was away", "last": True}))
+        read_until_last(ws)
+    assert lines == ["Kamala ji, are you there?",
+                     "Kamala ji, can you hear me? If you need a moment, just say so.",
+                     "I'm letting Ramesh know, and I'll stay on the line with you."]
+    assert sent["calls"][0][0] == FAMILY  # silence counts as a high red flag
+    assert "stopped responding" in sent["sms"][0][1]
+    told = fake.calls[1][-1]["content"]
+    assert "are you there?" in told and "stopped responding" in told and "Sorry, I was away" in told
+
+
+def test_saved_retry_runs_after_restart(monkeypatch, sent, with_family):
+    monkeypatch.setattr(main, "RETRY_SECONDS", 3600)
+    with TestClient(main.app) as client:
+        client.post(f"/checkin/status?to={quote(ELDER)}&attempt=1", data={"CallSid": "CAr", "CallStatus": "no-answer"})
+    [(retry_id, phone, attempt, due)] = alerts.pending_retries()
+    assert phone == ELDER and attempt == 2
+    alerts.remove_retry(retry_id)
+    from datetime import datetime, timezone
+    alerts.add_retry(ELDER, 2, datetime.now(timezone.utc))  # as if it fell due while the server was down
+    with TestClient(main.app):  # startup reloads saved retries
+        wait_for(lambda: sent["calls"])
+    assert sent["calls"][0][0] == ELDER and alerts.pending_retries() == []

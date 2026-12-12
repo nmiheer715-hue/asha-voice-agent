@@ -37,12 +37,13 @@ def _db() -> sqlite3.Connection:
 
 
 def record_event(call_sid: str, elder: str, kind: str, summary: str,
-                 category: str | None = None, severity: str | None = None) -> None:
+                 category: str | None = None, severity: str | None = None,
+                 ts: datetime | None = None) -> None:
     with _db() as conn:
         conn.execute(
             "INSERT INTO events (ts, call_sid, elder, kind, category, severity, summary) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (datetime.now(timezone.utc).isoformat(), call_sid, elder, kind, category, severity, summary),
+            ((ts or datetime.now(timezone.utc)).isoformat(), call_sid, elder, kind, category, severity, summary),
         )
 
 
@@ -100,8 +101,8 @@ async def _text_family(profile: Profile, body: str) -> bool:
 
 async def red_flag(profile: Profile, call_sid: str, category: str, severity: str, summary: str) -> str:
     """Log a red flag and text the family. Returns a short status for the model."""
-    record_event(call_sid, profile.elder_name, "red_flag", summary, category, severity)
-    repeats = sum(1 for kind, cat in _week(profile.elder_name) if kind == "red_flag" and cat == category)
+    record_event(call_sid, profile.log_key, "red_flag", summary, category, severity)
+    repeats = sum(1 for kind, cat in _week(profile.log_key) if kind == "red_flag" and cat == category)
     again = f" {_ordinal(repeats)} time this week." if repeats > 1 else ""
     body = (
         f"Asha alert ({severity.upper()}): {profile.elder_name} - {summary} "
@@ -114,13 +115,13 @@ async def red_flag(profile: Profile, call_sid: str, category: str, severity: str
 
 def record_summary(profile: Profile, call_sid: str, summary: str, medicines_taken: bool) -> None:
     category = "medicines_taken" if medicines_taken else "medicines_missed"
-    record_event(call_sid, profile.elder_name, "call_summary", summary, category)
+    record_event(call_sid, profile.log_key, "call_summary", summary, category)
 
 
 async def text_summary(profile: Profile, summary: str) -> None:
     """Text the end-of-call summary to the family, with the weekly trend."""
     await _text_family(
-        profile, f"Asha check-in with {profile.elder_name} ({_now()}): {summary} {trend(profile.elder_name)}"
+        profile, f"Asha check-in with {profile.elder_name} ({_now()}): {summary} {trend(profile.log_key)}"
     )
 
 
@@ -129,5 +130,39 @@ async def not_reached(profile: Profile, attempts: int) -> None:
     await _text_family(
         profile,
         f"Asha could not reach {profile.elder_name} after {attempts} tries (last at {_now()}). "
-        f"Please check on them. {trend(profile.elder_name)}",
+        f"Please check on them. {trend(profile.log_key)}",
     )
+
+
+async def technical_problem(profile: Profile) -> None:
+    await _text_family(
+        profile,
+        f"Asha's check-in with {profile.elder_name} was cut short by a technical problem ({_now()}). "
+        "Asha will try again; you may want to call them.",
+    )
+
+
+# --- Saved check-in retries (survive a server restart) ----------------------
+
+def _retries_db() -> sqlite3.Connection:
+    conn = _db()
+    conn.execute("CREATE TABLE IF NOT EXISTS retries (id INTEGER PRIMARY KEY, phone TEXT NOT NULL, "
+                 "attempt INTEGER NOT NULL, due TEXT NOT NULL)")
+    return conn
+
+
+def add_retry(phone: str, attempt: int, due: datetime) -> int:
+    with _retries_db() as conn:
+        return conn.execute("INSERT INTO retries (phone, attempt, due) VALUES (?, ?, ?)",
+                            (phone, attempt, due.isoformat())).lastrowid
+
+
+def pending_retries() -> list[tuple[int, str, int, datetime]]:
+    with _retries_db() as conn:
+        rows = conn.execute("SELECT id, phone, attempt, due FROM retries ORDER BY due").fetchall()
+    return [(i, phone, attempt, datetime.fromisoformat(due)) for i, phone, attempt, due in rows]
+
+
+def remove_retry(retry_id: int) -> None:
+    with _retries_db() as conn:
+        conn.execute("DELETE FROM retries WHERE id = ?", (retry_id,))

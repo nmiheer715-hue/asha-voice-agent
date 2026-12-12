@@ -168,7 +168,8 @@ _client: anthropic.AsyncAnthropic | None = None
 def client() -> anthropic.AsyncAnthropic:
     global _client
     if _client is None:
-        _client = anthropic.AsyncAnthropic()
+        # A caller is waiting: one quick retry at most; the call loop has its own timeout and fallback.
+        _client = anthropic.AsyncAnthropic(max_retries=1, timeout=20.0)
     return _client
 
 

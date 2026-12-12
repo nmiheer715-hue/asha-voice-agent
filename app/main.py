@@ -11,6 +11,9 @@ moves the elder into a Conference that the family joins after a one-line brief.
 
 No-answer: an outbound check-in that is not answered (or reaches voicemail) is
 logged, retried, and after the last try the family gets a text.
+
+Robustness: a filler line if Claude is slow, a retry line if a turn fails, and
+"are you there?" nudges when the caller goes quiet; continued silence escalates.
 """
 
 import asyncio
@@ -19,7 +22,9 @@ import logging
 import os
 import secrets
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from xml.sax.saxutils import quoteattr
 
@@ -29,7 +34,7 @@ from fastapi.responses import Response
 
 load_dotenv()
 
-from app import alerts, llm, profiles, telephony  # noqa: E402  (needs env loaded first)
+from app import alerts, judge, llm, profiles, telephony  # noqa: E402  (needs env loaded first)
 from app.telephony import conference, say, twiml  # noqa: E402
 
 log = logging.getLogger("relay")
@@ -49,11 +54,46 @@ WELCOME_INBOUND = os.getenv(
 )
 FALLBACK_LINE = "Sorry, I'm having trouble hearing you right now. I'll call you back soon."
 MAX_STEPS = 4  # model steps (text + tool calls) per caller turn
+FILLER_SECONDS = float(os.getenv("FILLER_SECONDS", "2.5"))  # no first token by then: say a filler
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "15"))  # per model step
+MAX_FAILURES = 2  # failed turns in a row before Asha apologises and hangs up
+SILENCE_SECONDS = float(os.getenv("SILENCE_SECONDS", "10"))  # after Asha stops speaking
+
+LINES = {
+    "en-IN": {
+        "filler": "One moment.",
+        "retry": "Sorry, I didn't catch that. Could you say it again?",
+        "fallback": FALLBACK_LINE,
+        "nudge1": "{elder}, are you there?",
+        "nudge2": "{elder}, can you hear me? If you need a moment, just say so.",
+        "silent": "I'm letting {family} know, and I'll stay on the line with you.",
+        "handoff": "{family} is on the line now. I'm connecting you.",
+    },
+    "hi-IN": {
+        "filler": "Ek pal.",
+        "retry": "Maaf kijiye, main samajh nahi paayi. Kya aap phir se bol sakte hain?",
+        "fallback": "Maaf kijiye, abhi line mein dikkat hai. Main aapko thodi der mein phir call karungi.",
+        "nudge1": "{elder}, kya aap sun rahe hain?",
+        "nudge2": "{elder}, kya aap mujhe sun pa rahe hain? Agar thoda samay chahiye, to bata dijiye.",
+        "silent": "Main {family} ko bata rahi hoon, aur main line par aapke saath hoon.",
+        "handoff": "{family} ab line par hain. Main aapko unse jod rahi hoon.",
+    },
+}
 CHECKIN_ATTEMPTS = int(os.getenv("CHECKIN_ATTEMPTS", "2"))
 RETRY_SECONDS = float(os.getenv("RETRY_MINUTES", "10")) * 60
 UNANSWERED = {"busy", "no-answer", "failed"}
 
-app = FastAPI()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    for retry_id, phone, attempt, due in alerts.pending_retries():  # saved before a restart
+        _spawn(_retry_later(retry_id, phone, attempt, due))
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+app.include_router(judge.router)
 
 SESSIONS: dict[str, "CallSession"] = {}  # live relay sessions by call SID
 _background: set[asyncio.Task] = set()
@@ -167,17 +207,23 @@ async def checkin_missed(to: str, call_sid: str, attempt: int, why: str) -> None
         return
     _missed_sids.add(call_sid)
     profile = profiles.find(to)
-    alerts.record_event(call_sid, profile.elder_name, "no_answer", f"Check-in attempt {attempt}: {why}.")
+    alerts.record_event(call_sid, profile.log_key, "no_answer", f"Check-in attempt {attempt}: {why}.")
     log.info("check-in %s to %s missed (%s), attempt %d", call_sid, to, why, attempt)
     if attempt < CHECKIN_ATTEMPTS:
-        _spawn(_retry_later(to, attempt + 1))
+        due = datetime.now(timezone.utc) + timedelta(seconds=RETRY_SECONDS)
+        retry_id = alerts.add_retry(to, attempt + 1, due)
+        _spawn(_retry_later(retry_id, to, attempt + 1, due))
     else:
         await alerts.not_reached(profile, attempt)
 
 
-async def _retry_later(to: str, attempt: int) -> None:
-    await asyncio.sleep(RETRY_SECONDS)
-    await start_checkin(to, attempt)
+async def _retry_later(retry_id: int, to: str, attempt: int, due: datetime) -> None:
+    await asyncio.sleep(max(0.0, (due - datetime.now(timezone.utc)).total_seconds()))
+    alerts.remove_retry(retry_id)
+    try:
+        await start_checkin(to, attempt)
+    except Exception:
+        log.exception("retry call to %s failed", to)
 
 
 @app.post("/checkin/status")
@@ -290,11 +336,15 @@ class CallSession:
         self.interrupt_note = ""
         self.end_requested = False
         self.handing_off = False  # once set, the call is moving to the family conference
+        self.silence_task: asyncio.Task | None = None
+        self.nudges = 0  # "are you there?" lines since the caller last spoke
+        self.failures = 0  # failed turns in a row
+        self.pending_notes: list[str] = []  # things Claude should know with the next turn
 
     def setup(self, msg: dict) -> None:
         self.call_sid = msg.get("callSid", "")
         # Inbound: the elder is "from". Outbound (we dialled): the elder is "to".
-        self.profile = profiles.find(msg.get("from", ""), msg.get("to", ""))
+        self.profile = judge.TRIALS.get(self.call_sid) or profiles.find(msg.get("from", ""), msg.get("to", ""))
         greeting = (msg.get("customParameters") or {}).get("greeting", WELCOME)
         self.system = llm.system_prompt(self.profile, greeting)
         SESSIONS[self.call_sid] = self
@@ -306,10 +356,15 @@ class CallSession:
     async def send_text(self, token: str, last: bool) -> None:
         await self.send({"type": "text", "token": token, "last": last})
 
+    def line(self, name: str) -> str:
+        p = self.profile
+        return LINES.get(self.language, LINES["en-IN"])[name].format(elder=p.elder_name, family=p.family_name)
+
     def add_user_turn(self, text: str) -> None:
-        if self.interrupt_note:
-            text = f"{self.interrupt_note}\n{text}"
-            self.interrupt_note = ""
+        notes = self.pending_notes + ([self.interrupt_note] if self.interrupt_note else [])
+        if notes:
+            text = "\n".join(notes + [text])
+            self.pending_notes, self.interrupt_note = [], ""
         last = self.messages[-1] if self.messages else None
         if last and last["role"] == "user":
             # An interrupted reply, or a step that ended on tool results: extend that user turn.
@@ -326,6 +381,9 @@ class CallSession:
             return f"{p.family_name} is already being called."
         if not p.family_phone:
             return f"There is no phone number for {p.family_name}, so only the text was sent."
+        if not p.family_call:
+            return (f"This is a demo with only one phone, so {p.family_name} was texted, not phoned. "
+                    f"Tell the caller {p.family_name} has been told.")
         ESCALATIONS[self.call_sid] = Escalation(p, summary)
         query = f"?elder={quote(self.call_sid)}"
         try:
@@ -336,12 +394,13 @@ class CallSession:
                 timeout=25,
                 status_callback=PUBLIC_URL + "/family/status" + query,
                 machine_detection="DetectMessageEnd",
+                **({"time_limit": judge.CALL_SECONDS} if p.log_key.startswith("trial-") else {}),
             )
         except Exception:
             log.exception("family call failed")
             ESCALATIONS[self.call_sid].state = "unanswered"
             return f"Calling {p.family_name} failed; the text message was still sent."
-        alerts.record_event(self.call_sid, p.elder_name, "escalation", f"Phoned {p.family_name}: {summary}")
+        alerts.record_event(self.call_sid, p.log_key, "escalation", f"Phoned {p.family_name}: {summary}")
         return f"Phoning {p.family_name} now to join this call."
 
     async def run_tool(self, call: llm.ToolCall) -> tuple[str, bool]:
@@ -381,45 +440,100 @@ class CallSession:
 
     async def reply(self) -> None:
         started = time.perf_counter()
-        first = True
         spoken: list[str] = []
         self.end_requested = False
+
+        async def filler() -> None:
+            await asyncio.sleep(FILLER_SECONDS)
+            if not spoken:
+                log.info("slow first token: filler")
+                await self.send_text(self.line("filler") + " ", last=False)
+
+        filler_task = asyncio.create_task(filler())
         try:
             for _ in range(MAX_STEPS):
                 done = None
-                for attempt in range(2):
-                    try:
-                        async for item in llm.stream_step(self.system, self.messages):
-                            if isinstance(item, llm.StepDone):
-                                done = item
-                                continue
-                            if first:
-                                log.info("first token after %.0f ms", (time.perf_counter() - started) * 1000)
-                                first = False
-                            spoken.append(item)
-                            await self.send_text(item, last=False)
-                        break
-                    except ValueError:
-                        # Tool input JSON the SDK could not parse; re-issue the step once.
-                        if attempt:
-                            raise
+                async with asyncio.timeout(LLM_TIMEOUT):
+                    for attempt in range(2):
+                        try:
+                            async for item in llm.stream_step(self.system, self.messages):
+                                if isinstance(item, llm.StepDone):
+                                    done = item
+                                    continue
+                                if not spoken:
+                                    filler_task.cancel()
+                                    log.info("first token after %.0f ms", (time.perf_counter() - started) * 1000)
+                                spoken.append(item)
+                                await self.send_text(item, last=False)
+                            break
+                        except ValueError:
+                            # Tool input JSON the SDK could not parse; re-issue the step once.
+                            if attempt:
+                                raise
                 if done is None or done.stop_reason == "refusal":
-                    await self.send_text(FALLBACK_LINE, last=True)
-                    return
+                    raise RuntimeError(f"no usable reply (stop_reason={done and done.stop_reason})")
                 if not done.tool_calls:
                     self.messages.append({"role": "assistant", "content": done.content})
                     break
                 # Shielded: a barge-in must not leave an alert sent but missing from the history.
                 await asyncio.shield(self.run_tools_and_commit(done))
+            filler_task.cancel()
+            self.failures = 0
             await self.send_text("", last=True)
             if self.end_requested:
                 self.end_task = asyncio.create_task(
                     self.end_after("".join(spoken), {"reason": "check-in complete"}))
+            elif not self.handing_off:
+                self.arm_silence("".join(spoken))
         except asyncio.CancelledError:
+            filler_task.cancel()
             raise
         except Exception:
+            filler_task.cancel()
             log.exception("LLM reply failed")
-            await self.send_text(FALLBACK_LINE, last=True)
+            await self.turn_failed()
+
+    async def turn_failed(self) -> None:
+        """Claude failed or timed out: ask again, or after repeated failures apologise and hang up."""
+        self.failures += 1
+        if self.failures < MAX_FAILURES:
+            line = self.line("retry")
+            await self.send_text(line, last=True)
+            self.arm_silence(line)
+            return
+        line = self.line("fallback")
+        await self.send_text(line, last=True)
+        alerts.record_event(self.call_sid, self.profile.log_key, "error", "Call ended: assistant unavailable.")
+        _spawn(alerts.technical_problem(self.profile))
+        self.end_task = asyncio.create_task(self.end_after(line, {"reason": "technical problem"}))
+
+    def arm_silence(self, spoken: str) -> None:
+        """Start the "are you there?" timer once Asha has finished speaking."""
+        if self.silence_task and not self.silence_task.done():
+            self.silence_task.cancel()
+        self.silence_task = asyncio.create_task(self._silence(spoken))
+
+    async def _silence(self, spoken: str) -> None:
+        await asyncio.sleep(_speech_seconds(spoken) + SILENCE_SECONDS)
+        if self.handing_off or self.end_requested:
+            return
+        self.nudges += 1
+        if self.nudges <= 2:
+            line = self.line(f"nudge{self.nudges}")
+            self.pending_notes.append(f'[System note: the caller was silent, so you said: "{line}"]')
+            await self.send_text(line, last=True)
+            self.arm_silence(line)
+            return
+        # Still silent after two nudges: that is itself a red flag.
+        summary = f"{self.profile.elder_name} stopped responding during the check-in call."
+        status = await asyncio.shield(self._silent_escalation(summary))
+        line = self.line("silent")
+        self.pending_notes.append(f"[System note: the caller stopped responding. {status} You said: \"{line}\"]")
+        await self.send_text(line, last=True)
+
+    async def _silent_escalation(self, summary: str) -> str:
+        status = await alerts.red_flag(self.profile, self.call_sid, "other", "high", summary)
+        return status + " " + await self.call_family(summary)
 
     async def system_note(self, note: str) -> None:
         """Tell Claude something the phone system learned (e.g. the family didn't answer)."""
@@ -437,9 +551,7 @@ class CallSession:
         """The family picked up: say so, then end the relay so Twilio moves the elder to the conference."""
         self.handing_off = True
         await self.cancel_tasks()
-        name = self.profile.family_name
-        line = (f"{name} ab line par hain. Main aapko unse jod rahi hoon." if self.language == "hi-IN"
-                else f"{name} is on the line now. I'm connecting you.")
+        line = self.line("handoff")
         await self.send_text(line, last=True)
         self.end_task = asyncio.create_task(self.end_after(line, {"reason": "family-conference"}))
 
@@ -453,7 +565,9 @@ class CallSession:
         self.reply_task = asyncio.create_task(self.reply())
 
     async def cancel_tasks(self) -> None:
-        tasks = [self.reply_task] if self.handing_off else [self.reply_task, self.end_task]
+        tasks = [self.reply_task, self.silence_task]
+        if not self.handing_off:
+            tasks.append(self.end_task)
         for task in tasks:
             if task and not task.done():
                 task.cancel()
@@ -461,7 +575,7 @@ class CallSession:
                     await task
                 except asyncio.CancelledError:
                     pass
-        self.reply_task = None
+        self.reply_task = self.silence_task = None
         if not self.handing_off:
             self.end_task = None
 
@@ -484,6 +598,7 @@ async def relay(ws: WebSocket) -> None:
                 if not msg.get("last", True) or session.handing_off:
                     continue  # partial transcript, or the call is moving to the family
                 log.info("caller: %s", msg.get("voicePrompt"))
+                session.nudges = 0
                 session.add_user_turn(msg.get("voicePrompt", ""))
                 await session.start_reply()
             elif kind == "interrupt":

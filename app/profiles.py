@@ -5,10 +5,11 @@ Without it, a demo profile is used so the agent always has someone to be.
 """
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-PROFILES_PATH = Path(__file__).resolve().parent.parent / "data" / "profiles.json"
+PROFILES_PATH = Path(os.getenv("PROFILES_PATH", Path(__file__).resolve().parent.parent / "data" / "profiles.json"))
 
 
 @dataclass
@@ -30,6 +31,12 @@ class Profile:
     elder_phone: str = ""
     preferred_language: str = "en-IN"
     medicines: list[Medicine] = field(default_factory=list)
+    family_call: bool = True  # False: text the family but don't phone them (judge demo, one phone)
+    key: str = ""  # event-log key; defaults to elder_name
+
+    @property
+    def log_key(self) -> str:
+        return self.key or self.elder_name
 
 
 DEMO = Profile(

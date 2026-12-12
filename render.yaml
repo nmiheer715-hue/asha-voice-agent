@@ -1,0 +1,31 @@
+# Render blueprint (render.com). Not deployed yet: creating it needs a Render account,
+# and the persistent disk (for the SQLite log and data/profiles.json) needs a paid plan.
+services:
+  - type: web
+    name: asha-voice
+    runtime: docker
+    plan: starter            # always on; free instances sleep, which breaks judge calls
+    healthCheckPath: /health
+    disk:
+      name: asha-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: PUBLIC_URL
+        sync: false          # https://<service>.onrender.com
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_NUMBER
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: JUDGE_CODE
+        sync: false
+      - key: CLAUDE_MODEL
+        value: claude-opus-5-5
+      - key: CLAUDE_EFFORT
+        value: low
