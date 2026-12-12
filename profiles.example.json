@@ -1,0 +1,16 @@
+[
+  {
+    "elder_name": "Kamala ji",
+    "age": 74,
+    "city": "Mysuru",
+    "family_name": "Ramesh",
+    "family_relation": "son",
+    "family_phone": "+1XXXXXXXXXX",
+    "elder_phone": "+91XXXXXXXXXX",
+    "preferred_language": "en-IN",
+    "medicines": [
+      {"name": "Amlodipine", "dose": "5 mg", "when": "morning, after breakfast", "purpose": "blood pressure"},
+      {"name": "Metformin", "dose": "500 mg", "when": "night, after dinner", "purpose": "sugar"}
+    ]
+  }
+]
