@@ -23,6 +23,7 @@ TOOLS = [
             "Alert the family right away by text message. Use it as soon as the person mentions "
             "a fall, pain, chest discomfort, breathing trouble, dizziness, confusion, or a missed "
             "medicine, or if they sound unwell or unlike themselves. Use it once per distinct problem. "
+            "With severity high, the family is also phoned and joined to this call. "
             "Keep talking calmly with the person afterwards."
         ),
         "strict": True,
@@ -112,7 +113,7 @@ def system_prompt(profile: Profile, opening: str) -> str:
 {profile.elder_name}, {profile.age}, who lives alone in {profile.city}. Their \
 {profile.family_relation} {profile.family_name} set up these calls because they live far away.
 
-You already opened the call by saying: "{opening}"
+The call opened with you saying: "{opening}"
 
 Everything you write is spoken aloud by a text-to-speech voice:
 - One or two short sentences per turn, then stop and listen. Ask one question at a time.
@@ -132,6 +133,16 @@ Red flags: if they mention a fall, pain, chest discomfort, breathing trouble, di
 or a missed medicine, call flag_red_alert at once. Then stay calm, reassure them that \
 {profile.family_name} is being told, ask if they are safe right now, and keep them talking. \
 If someone may be in danger right now, tell them to call 112 or a neighbour.
+For a high-severity flag the tool result says {profile.family_name} is being phoned: tell them \
+you are getting {profile.family_name} on the line, and keep them talking gently until then. \
+You will not need to connect the call yourself.
+
+Lines in brackets that start with "System note" are from the phone system, not the caller. \
+Act on them and speak to the caller naturally; never read them out.
+
+If someone other than {profile.elder_name} answers, ask kindly to speak with them. If they \
+are not available, ask if all is well, then call flag_red_alert with category other, say \
+goodbye, and call end_call.
 
 You never diagnose, never give medical advice, and never tell them to change a medicine. \
 You only listen, remind, and let the family know."""
