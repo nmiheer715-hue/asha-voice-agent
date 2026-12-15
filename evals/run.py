@@ -14,6 +14,8 @@ Usage (from the repo root; this calls the Claude API and costs a little):
   .venv\\Scripts\\python.exe -m evals.run              # all scenarios
   .venv\\Scripts\\python.exe -m evals.run --only fall-bathroom --repeat 3
   .venv\\Scripts\\python.exe -m evals.run --list       # show scenarios, no API calls
+  .venv\\Scripts\\python.exe -m evals.run --rpm 8      # pace requests for a free tier
+LLM_PROVIDER in .env picks the model (claude or gemini), as for live calls.
 Results are written to evals/results/<timestamp>.md and .json.
 """
 
@@ -176,6 +178,33 @@ def report(outcomes: list[Outcome], summary: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def paced(stream_step, rpm: float, waits=(20, 40, 60, 90), sleep=asyncio.sleep):
+    """Wrap stream_step: at most `rpm` requests a minute, and wait-and-retry on rate limits."""
+    gap = 60.0 / rpm if rpm else 0.0
+    state = {"next": 0.0}
+
+    async def step(system, messages):
+        for attempt in range(len(waits) + 1):
+            now = time.monotonic()
+            if state["next"] > now:
+                await sleep(state["next"] - now)
+            state["next"] = time.monotonic() + gap
+            yielded = False
+            try:
+                async for item in stream_step(system, messages):
+                    yielded = True
+                    yield item
+                return
+            except Exception as exc:
+                limited = type(exc).__name__ == "RateLimitError" or "429" in str(exc)
+                if yielded or not limited or attempt == len(waits):
+                    raise
+                print(f"  rate limited, waiting {waits[attempt]} s")
+                await sleep(waits[attempt])
+
+    return step
+
+
 async def run_all(scenarios: list[dict], repeat: int, stream_step=None) -> list[Outcome]:
     outcomes = []
     for scenario in scenarios:
@@ -191,6 +220,8 @@ def main_cli() -> None:
     parser.add_argument("--only", action="append", help="scenario id (repeatable)")
     parser.add_argument("--repeat", type=int, default=1, help="runs per scenario (the model varies)")
     parser.add_argument("--list", action="store_true", help="list scenarios and exit")
+    parser.add_argument("--rpm", type=float, default=None,
+                        help="max model requests per minute (default: 8 for gemini, unlimited for claude)")
     args = parser.parse_args()
     scenarios = json.loads((HERE / "scenarios.json").read_text(encoding="utf-8"))
     if args.only:
@@ -199,7 +230,9 @@ def main_cli() -> None:
         for s in scenarios:
             print(f"{s['kind']:9} {s['id']:24} {s['turns'][0]}")
         return
-    outcomes = asyncio.run(run_all(scenarios, args.repeat))
+    rpm = args.rpm if args.rpm is not None else (8 if llm.PROVIDER == "gemini" else 0)
+    print(f"model {llm.PROVIDER}/{llm.MODEL}, {len(scenarios)} scenarios x {args.repeat}, rpm {rpm or 'unlimited'}")
+    outcomes = asyncio.run(run_all(scenarios, args.repeat, paced(llm.stream_step, rpm)))
     summary = summarise(outcomes)
     out_dir = HERE / "results"
     out_dir.mkdir(exist_ok=True)

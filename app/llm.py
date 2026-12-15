@@ -1,5 +1,11 @@
-"""Claude for a phone call: the check-in prompt, tools, and one streamed step."""
+"""The model for a phone call: the check-in prompt, tools, and one streamed step.
 
+LLM_PROVIDER picks the model: "claude" (Anthropic API, default) or "gemini"
+(Google's OpenAI-compatible endpoint, which has a free tier). The conversation
+history is always kept in Anthropic's block format; the Gemini path converts it.
+"""
+
+import json
 import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -9,9 +15,15 @@ import anthropic
 
 from app.profiles import Profile
 
-MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5")
-# Voice needs a fast first token; "low" effort keeps thinking short.
-EFFORT = os.getenv("CLAUDE_EFFORT", "low")
+PROVIDER = os.getenv("LLM_PROVIDER", "claude").lower()
+if PROVIDER == "gemini":
+    MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+    EFFORT = os.getenv("GEMINI_REASONING", "low")  # reasoning_effort
+else:
+    MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5")
+    # Voice needs a fast first token; "low" effort keeps thinking short.
+    EFFORT = os.getenv("CLAUDE_EFFORT", "low")
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
 CATEGORIES = ["fall", "pain", "dizziness", "confusion", "missed_medicine", "breathing", "other"]
 LANGUAGES = {"en-IN": "English", "hi-IN": "Hindi"}
@@ -175,6 +187,12 @@ def client() -> anthropic.AsyncAnthropic:
 
 async def stream_step(system: str, messages: list[dict]) -> AsyncIterator[str | StepDone]:
     """Stream one model step: yields text chunks, then a StepDone."""
+    step = _gemini_step if PROVIDER == "gemini" else _claude_step
+    async for item in step(system, messages):
+        yield item
+
+
+async def _claude_step(system: str, messages: list[dict]) -> AsyncIterator[str | StepDone]:
     async with client().beta.messages.stream(
         model=MODEL,
         max_tokens=4096,
@@ -192,3 +210,115 @@ async def stream_step(system: str, messages: list[dict]) -> AsyncIterator[str | 
         final = await stream.get_final_message()
     calls = [ToolCall(b.id, b.name, b.input) for b in final.content if b.type == "tool_use"]
     yield StepDone(content=final.content, stop_reason=final.stop_reason, tool_calls=calls)
+
+
+# --- Gemini (OpenAI-compatible endpoint) ---------------------------------------
+
+_gemini = None
+
+
+def gemini_client():
+    global _gemini
+    if _gemini is None:
+        from openai import AsyncOpenAI
+
+        _gemini = AsyncOpenAI(api_key=os.environ["GEMINI_API_KEY"], base_url=GEMINI_BASE_URL,
+                              max_retries=1, timeout=20.0)
+    return _gemini
+
+
+def _block(b: Any) -> dict:
+    """A content block as a dict (Claude SDK objects or our own dicts)."""
+    return b if isinstance(b, dict) else b.model_dump()
+
+
+def to_openai_messages(system: str, messages: list[dict]) -> list[dict]:
+    """Convert the Anthropic-format history to OpenAI chat messages."""
+    out: list[dict] = [{"role": "system", "content": system}]
+    for m in messages:
+        if isinstance(m["content"], str):
+            out.append({"role": m["role"], "content": m["content"]})
+            continue
+        blocks = [_block(b) for b in m["content"]]
+        if m["role"] == "assistant":
+            text = "".join(b["text"] for b in blocks if b["type"] == "text")
+            calls = []
+            for b in blocks:
+                if b["type"] != "tool_use":
+                    continue
+                call = {"id": b["id"], "type": "function",
+                        "function": {"name": b["name"], "arguments": json.dumps(b["input"])}}
+                if b.get("extra_content"):  # Gemini's thought signature must be sent back
+                    call["extra_content"] = b["extra_content"]
+                calls.append(call)
+            msg: dict = {"role": "assistant", "content": text or None}
+            if calls:
+                msg["tool_calls"] = calls
+            out.append(msg)
+        else:
+            texts = []
+            for b in blocks:
+                if b["type"] == "tool_result":
+                    content = b["content"] if isinstance(b["content"], str) else json.dumps(b["content"])
+                    out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": content})
+                elif b["type"] == "text":
+                    texts.append(b["text"])
+            if texts:
+                out.append({"role": "user", "content": "\n".join(texts)})
+    return out
+
+
+OPENAI_TOOLS = [
+    {"type": "function",
+     "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
+    for t in TOOLS
+]
+
+
+async def _gemini_step(system: str, messages: list[dict]) -> AsyncIterator[str | StepDone]:
+    stream = await gemini_client().chat.completions.create(
+        model=MODEL,
+        messages=to_openai_messages(system, messages),
+        tools=OPENAI_TOOLS,
+        reasoning_effort=EFFORT,
+        stream=True,
+    )
+    text: list[str] = []
+    partial: dict[int, dict] = {}  # tool calls arrive in pieces, keyed by index
+    finish = None
+    async for chunk in stream:
+        if not chunk.choices:
+            continue
+        choice = chunk.choices[0]
+        delta = choice.delta
+        if delta.content:
+            text.append(delta.content)
+            yield delta.content
+        for tc in delta.tool_calls or []:
+            slot = partial.setdefault(tc.index if tc.index is not None else len(partial),
+                                      {"id": "", "name": "", "args": "", "extra": None})
+            if tc.id:
+                slot["id"] = tc.id
+            if tc.function and tc.function.name:
+                slot["name"] = tc.function.name
+            if tc.function and tc.function.arguments:
+                slot["args"] += tc.function.arguments
+            extra = getattr(tc, "extra_content", None) or (tc.model_extra or {}).get("extra_content")
+            if extra:
+                slot["extra"] = extra
+        finish = choice.finish_reason or finish
+    content: list[dict] = [{"type": "text", "text": "".join(text)}] if text else []
+    calls = []
+    for i, slot in sorted(partial.items()):
+        try:
+            args = json.loads(slot["args"] or "{}")
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"unparseable tool arguments: {slot['args']!r}") from exc
+        call_id = slot["id"] or f"call_{i}"
+        block = {"type": "tool_use", "id": call_id, "name": slot["name"], "input": args}
+        if slot["extra"]:
+            block["extra_content"] = slot["extra"]
+        content.append(block)
+        calls.append(ToolCall(call_id, slot["name"], args))
+    stop = {"tool_calls": "tool_use", "stop": "end_turn", "content_filter": "refusal"}.get(finish, finish)
+    yield StepDone(content=content, stop_reason=stop, tool_calls=calls)
