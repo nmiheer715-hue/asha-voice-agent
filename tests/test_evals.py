@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 from app import llm
@@ -86,3 +87,35 @@ def test_api_error_is_recorded_not_raised():
 
     out = asyncio.run(run.run_scenario(scenario("all-good"), broken))
     assert not out.passed and "overloaded" in out.why
+
+
+def test_errored_scenarios_are_not_scored():
+    ok = run.Outcome("a", "no_flag", passed=True, flag_ok=True)
+    broken = run.Outcome("b", "no_flag", error="RateLimitError: 429")
+    summary = run.summarise([ok, broken])
+    assert summary["false_alarms"] == "0/1" and summary["errors"] == 1
+
+
+def test_run_stops_when_quota_is_used_up():
+    class RateLimitError(Exception):
+        pass
+
+    async def limited(system, messages):
+        raise RateLimitError("429")
+        yield  # pragma: no cover
+
+    async def no_sleep(seconds):
+        pass
+
+    outs = asyncio.run(run.run_all(SCENARIOS[:3], 1, run.paced(limited, rpm=0, waits=(1,), sleep=no_sleep)))
+    assert len(outs) == 1 and "RateLimitError" in outs[0].error
+
+
+def test_pacing_wait_is_not_counted_as_model_latency():
+    async def fake_sleep(seconds):
+        await asyncio.sleep(0)
+
+    step = run.paced(fake_claude([]), rpm=0.001, sleep=fake_sleep)  # huge gap between requests
+    step.state["next"] = time.monotonic() + 5  # pretend the next slot is 5 s away
+    out = asyncio.run(run.run_scenario(scenario("tablet-late-but-taken"), step))
+    assert out.first_token_ms and all(ms < 1000 for ms in out.first_token_ms)

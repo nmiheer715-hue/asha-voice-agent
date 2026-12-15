@@ -13,6 +13,17 @@ Two kinds of test feed the numbers in the main README.
 
 This calls the Claude API (about 20 to 60 short conversations, a few US cents to a dollar or so depending on the model). It prints red-flag recall, false alarms, Hindi switching and Claude's first-token time, and writes a report to `evals/results/` (gitignored; copy the summary into the README).
 
+### On Gemini's free tier
+
+Set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` in `.env`. The free tier has a small daily request quota (on 15 Dec 2026 it ran out after about 6 scenarios on `gemini-3.6-flash`), and it resets at midnight US Pacific time (1:30 PM IST). When the quota runs out the run stops and tells you; carry on the next day with:
+
+```powershell
+$env:GEMINI_MODEL="gemini-3.6-flash"; $env:GEMINI_TIMEOUT="90"
+.venv\Scripts\python.exe -m evals.run --resume evals\results\<stamp>.json
+```
+
+Only scenarios that hit API errors are rerun; scored ones are kept. `--repeat 3` needs several days on the free tier. Free-tier replies were slow (10 to 16 s for a short answer), so its timing numbers say nothing about a live call.
+
 ## 2. Real phone calls (once the Twilio number works)
 
 Run the same scenarios out loud on real calls, about 20 in total, and add one row per call to `call-log.csv`:

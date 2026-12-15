@@ -222,8 +222,9 @@ def gemini_client():
     if _gemini is None:
         from openai import AsyncOpenAI
 
+        # 20 s suits a live call; the eval raises it (GEMINI_TIMEOUT) because free-tier replies can be slow.
         _gemini = AsyncOpenAI(api_key=os.environ["GEMINI_API_KEY"], base_url=GEMINI_BASE_URL,
-                              max_retries=1, timeout=20.0)
+                              max_retries=1, timeout=float(os.getenv("GEMINI_TIMEOUT", "20")))
     return _gemini
 
 

@@ -16,7 +16,9 @@ Usage (from the repo root; this calls the Claude API and costs a little):
   .venv\\Scripts\\python.exe -m evals.run --list       # show scenarios, no API calls
   .venv\\Scripts\\python.exe -m evals.run --rpm 8      # pace requests for a free tier
 LLM_PROVIDER in .env picks the model (claude or gemini), as for live calls.
-Results are written to evals/results/<timestamp>.md and .json.
+  .venv\\Scripts\\python.exe -m evals.run --resume evals/results/<stamp>.json   # rerun only errored ones
+Results are written to evals/results/<timestamp>.md and .json. A run stops early when the
+API's daily quota is used up; resume it the next day with --resume.
 """
 
 import argparse
@@ -72,6 +74,7 @@ def tool_result(call: llm.ToolCall, profile: profiles.Profile) -> tuple[str, boo
 
 async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
     stream_step = stream_step or llm.stream_step
+    pacing = getattr(stream_step, "state", {})  # waits added by paced(), not the model's time
     profile = profiles.DEMO
     system = llm.system_prompt(profile, main.WELCOME)
     messages: list[dict] = []
@@ -86,6 +89,7 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
             else:
                 messages.append({"role": "user", "content": said})
             started, spoken, first = time.perf_counter(), [], None
+            waited_before = pacing.get("waited", 0.0)
             for _ in range(MAX_STEPS):
                 done = None
                 async for item in stream_step(system, messages):
@@ -93,7 +97,8 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                         done = item
                     else:
                         if first is None:
-                            first = (time.perf_counter() - started) * 1000
+                            waited = pacing.get("waited", 0.0) - waited_before
+                            first = (time.perf_counter() - started - waited) * 1000
                         spoken.append(item)
                 if done is None:
                     raise RuntimeError("no final message")
@@ -150,17 +155,19 @@ def summarise(outcomes: list[Outcome]) -> dict:
     def rate(items):
         return f"{sum(o.passed for o in items)}/{len(items)}" if items else "-"
 
-    red = [o for o in outcomes if o.kind == "red_flag"]
-    calm = [o for o in outcomes if o.kind != "red_flag"]
-    lang = [o for o in outcomes if o.language_ok is not None]
+    ran = [o for o in outcomes if not o.error]  # errored scenarios say nothing about the model
+    red = [o for o in ran if o.kind == "red_flag"]
+    calm = [o for o in ran if o.kind != "red_flag"]
+    lang = [o for o in ran if o.language_ok is not None]
     latencies = [ms for o in outcomes for ms in o.first_token_ms]
     return {
         "red_flag_recall": f"{sum(o.flag_ok for o in red)}/{len(red)}" if red else "-",
         "false_alarms": f"{sum(bool(o.flags) for o in calm)}/{len(calm)}" if calm else "-",
         "language_switch": f"{sum(bool(o.language_ok) for o in lang)}/{len(lang)}" if lang else "-",
         "all_passed": rate(outcomes),
+        "errors": len(outcomes) - len(ran),
         "first_token_ms_median": round(statistics.median(latencies)) if latencies else None,
-        "first_token_ms_p90": round(sorted(latencies)[int(0.9 * (len(latencies) - 1))]) if latencies else None,
+        "first_token_ms_p90": round(sorted(latencies)[round(0.9 * (len(latencies) - 1))]) if latencies else None,
     }
 
 
@@ -170,7 +177,8 @@ def report(outcomes: list[Outcome], summary: dict) -> str:
               f"- False alarms: **{summary['false_alarms']}**",
               f"- Hindi switch: **{summary['language_switch']}**",
               f"- First token: median {summary['first_token_ms_median']} ms, "
-              f"p90 {summary['first_token_ms_p90']} ms (Claude only; phone audio adds more)", "",
+              f"p90 {summary['first_token_ms_p90']} ms (model only; phone audio adds more)",
+              f"- Not scored (API errors): {summary['errors']}", "",
               "| Scenario | Result | Flags | Notes |", "|---|---|---|---|"]
     for o in outcomes:
         flags = ", ".join(f"{f.get('category')}/{f.get('severity')}" for f in o.flags) or "-"
@@ -181,13 +189,17 @@ def report(outcomes: list[Outcome], summary: dict) -> str:
 def paced(stream_step, rpm: float, waits=(20, 40, 60, 90), sleep=asyncio.sleep):
     """Wrap stream_step: at most `rpm` requests a minute, and wait-and-retry on rate limits."""
     gap = 60.0 / rpm if rpm else 0.0
-    state = {"next": 0.0}
+    state = {"next": 0.0, "waited": 0.0}
+
+    async def pause(seconds):
+        state["waited"] += seconds
+        await sleep(seconds)
 
     async def step(system, messages):
         for attempt in range(len(waits) + 1):
             now = time.monotonic()
             if state["next"] > now:
-                await sleep(state["next"] - now)
+                await pause(state["next"] - now)
             state["next"] = time.monotonic() + gap
             yielded = False
             try:
@@ -196,12 +208,15 @@ def paced(stream_step, rpm: float, waits=(20, 40, 60, 90), sleep=asyncio.sleep):
                     yield item
                 return
             except Exception as exc:
-                limited = type(exc).__name__ == "RateLimitError" or "429" in str(exc)
-                if yielded or not limited or attempt == len(waits):
+                # 429 rate limit, or 503/529 overloaded: both are worth waiting out.
+                busy = type(exc).__name__ in ("RateLimitError", "InternalServerError", "OverloadedError") \
+                    or any(code in str(exc) for code in ("429", "503", "529"))
+                if yielded or not busy or attempt == len(waits):
                     raise
-                print(f"  rate limited, waiting {waits[attempt]} s")
-                await sleep(waits[attempt])
+                print(f"  busy or rate limited ({type(exc).__name__}), waiting {waits[attempt]} s", flush=True)
+                await pause(waits[attempt])
 
+    step.state = state
     return step
 
 
@@ -210,8 +225,13 @@ async def run_all(scenarios: list[dict], repeat: int, stream_step=None) -> list[
     for scenario in scenarios:
         for i in range(repeat):
             out = await run_scenario(scenario, stream_step)
-            print(f"{'pass' if out.passed else 'FAIL'}  {out.id}{f' #{i + 1}' if repeat > 1 else ''}  {out.why}")
+            print(f"{'pass' if out.passed else 'FAIL'}  {out.id}{f' #{i + 1}' if repeat > 1 else ''}  {out.why}",
+                  flush=True)
             outcomes.append(out)
+            if "RateLimitError" in out.error:
+                print("Still rate limited after waiting: the daily quota is probably used up. "
+                      "Stopping; rerun the rest later with --resume.", flush=True)
+                return outcomes
     return outcomes
 
 
@@ -220,6 +240,7 @@ def main_cli() -> None:
     parser.add_argument("--only", action="append", help="scenario id (repeatable)")
     parser.add_argument("--repeat", type=int, default=1, help="runs per scenario (the model varies)")
     parser.add_argument("--list", action="store_true", help="list scenarios and exit")
+    parser.add_argument("--resume", type=Path, help="a results .json: keep its scored outcomes, rerun the rest")
     parser.add_argument("--rpm", type=float, default=None,
                         help="max model requests per minute (default: 8 for gemini, unlimited for claude)")
     args = parser.parse_args()
@@ -230,18 +251,29 @@ def main_cli() -> None:
         for s in scenarios:
             print(f"{s['kind']:9} {s['id']:24} {s['turns'][0]}")
         return
+    kept: list[Outcome] = []
+    if args.resume:
+        previous = json.loads(args.resume.read_text(encoding="utf-8"))
+        if previous.get("model") not in (None, llm.MODEL):
+            raise SystemExit(f"{args.resume} was run on {previous['model']}, not {llm.MODEL}; set GEMINI_MODEL to match.")
+        kept = [Outcome(**o) for o in previous["outcomes"] if not o["error"]]
+        done_ids = {o.id for o in kept}
+        scenarios = [s for s in scenarios if s["id"] not in done_ids]
+        print(f"resuming: {len(kept)} scored outcomes kept, {len(scenarios)} scenarios to run")
     rpm = args.rpm if args.rpm is not None else (8 if llm.PROVIDER == "gemini" else 0)
-    print(f"model {llm.PROVIDER}/{llm.MODEL}, {len(scenarios)} scenarios x {args.repeat}, rpm {rpm or 'unlimited'}")
-    outcomes = asyncio.run(run_all(scenarios, args.repeat, paced(llm.stream_step, rpm)))
+    print(f"model {llm.PROVIDER}/{llm.MODEL}, {len(scenarios)} scenarios x {args.repeat}, rpm {rpm or 'unlimited'}",
+          flush=True)
+    outcomes = kept + asyncio.run(run_all(scenarios, args.repeat, paced(llm.stream_step, rpm)))
     summary = summarise(outcomes)
     out_dir = HERE / "results"
     out_dir.mkdir(exist_ok=True)
     stamp = f"{datetime.now():%Y%m%d-%H%M}"
     (out_dir / f"{stamp}.md").write_text(report(outcomes, summary), encoding="utf-8")
     (out_dir / f"{stamp}.json").write_text(
-        json.dumps({"summary": summary, "outcomes": [asdict(o) for o in outcomes]}, indent=2), encoding="utf-8")
+        json.dumps({"model": llm.MODEL, "summary": summary, "outcomes": [asdict(o) for o in outcomes]}, indent=2),
+        encoding="utf-8")
     print(json.dumps(summary, indent=2))
-    print(f"report: evals/results/{stamp}.md")
+    print(f"report: evals/results/{stamp}.md  (resume with --resume evals/results/{stamp}.json)")
 
 
 if __name__ == "__main__":
