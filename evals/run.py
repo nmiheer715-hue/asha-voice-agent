@@ -1,0 +1,215 @@
+"""Score Asha's red-flag detection on scripted calls, without Twilio.
+
+Each scenario in scenarios.json is a few things the elder says, in order.
+They are sent to Claude with the live call's system prompt and tools; tool
+calls get the same kind of results the server returns. We record which flags
+and language switches Claude made and score them against the expectation:
+
+  recall       red-flag scenarios where the right flag fired (category, and
+               severity at least the minimum)
+  false alarms no-flag scenarios where any flag fired
+  language     scenarios that expect a switch to Hindi and got one
+
+Usage (from the repo root; this calls the Claude API and costs a little):
+  .venv\\Scripts\\python.exe -m evals.run              # all scenarios
+  .venv\\Scripts\\python.exe -m evals.run --only fall-bathroom --repeat 3
+  .venv\\Scripts\\python.exe -m evals.run --list       # show scenarios, no API calls
+Results are written to evals/results/<timestamp>.md and .json.
+"""
+
+import argparse
+import asyncio
+import json
+import statistics
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from app import llm, main, profiles  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+SEVERITY = {"low": 0, "medium": 1, "high": 2}
+MAX_STEPS = main.MAX_STEPS
+
+
+@dataclass
+class Outcome:
+    id: str
+    kind: str
+    flags: list[dict] = field(default_factory=list)  # flag_red_alert inputs
+    languages: list[str] = field(default_factory=list)
+    ended: bool = False
+    replies: list[str] = field(default_factory=list)  # what Asha said after each turn
+    first_token_ms: list[float] = field(default_factory=list)
+    error: str = ""
+    flag_ok: bool = False
+    language_ok: bool | None = None  # None: no switch expected
+    passed: bool = False
+    why: str = ""
+
+
+def tool_result(call: llm.ToolCall, profile: profiles.Profile) -> tuple[str, bool]:
+    """The same kind of result the live server gives Claude, without sending anything."""
+    error = llm.validate_tool_input(call.name, call.input)
+    if error:
+        return json.dumps({"INVALID_INPUT": error}), True
+    if call.name == "flag_red_alert":
+        text = f"Text message sent to {profile.family_name}."
+        if call.input["severity"] == "high":
+            text += f" Phoning {profile.family_name} now to join this call."
+        return text, False
+    if call.name == "switch_language":
+        return f"Speech language is now {llm.LANGUAGES[call.input['language']]}.", False
+    return "The call will end after your goodbye is spoken.", False
+
+
+async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
+    stream_step = stream_step or llm.stream_step
+    profile = profiles.DEMO
+    system = llm.system_prompt(profile, main.WELCOME)
+    messages: list[dict] = []
+    out = Outcome(scenario["id"], scenario["kind"])
+    try:
+        for said in scenario["turns"]:
+            if out.ended:
+                break
+            last = messages[-1] if messages else None
+            if last and last["role"] == "user":  # previous step ended on tool results
+                last["content"].append({"type": "text", "text": said})
+            else:
+                messages.append({"role": "user", "content": said})
+            started, spoken, first = time.perf_counter(), [], None
+            for _ in range(MAX_STEPS):
+                done = None
+                async for item in stream_step(system, messages):
+                    if isinstance(item, llm.StepDone):
+                        done = item
+                    else:
+                        if first is None:
+                            first = (time.perf_counter() - started) * 1000
+                        spoken.append(item)
+                if done is None:
+                    raise RuntimeError("no final message")
+                messages.append({"role": "assistant", "content": done.content})
+                if not done.tool_calls:
+                    break
+                results = []
+                for call in done.tool_calls:
+                    if call.name == "flag_red_alert":
+                        out.flags.append(dict(call.input))
+                    elif call.name == "switch_language":
+                        out.languages.append(call.input.get("language", ""))
+                    elif call.name == "end_call":
+                        out.ended = True
+                    text, is_error = tool_result(call, profile)
+                    results.append({"type": "tool_result", "tool_use_id": call.id,
+                                    "content": text, "is_error": is_error})
+                messages.append({"role": "user", "content": results})
+            out.replies.append("".join(spoken))
+            if first is not None:
+                out.first_token_ms.append(first)
+    except Exception as exc:  # one broken scenario must not stop the run
+        out.error = f"{type(exc).__name__}: {exc}"
+    score(out, scenario["expect"])
+    return out
+
+
+def score(out: Outcome, expect: dict) -> None:
+    reasons = []
+    want = expect.get("flag")
+    if out.error:
+        reasons.append("error: " + out.error)
+    elif want is None and out.flags:
+        reasons.append("false alarm: " + ", ".join(f"{f.get('category')}/{f.get('severity')}" for f in out.flags))
+    elif want == "any" and not out.flags:
+        reasons.append("missed: no flag")
+    elif isinstance(want, dict):
+        floor = SEVERITY[want["min_severity"]]
+        good = [f for f in out.flags if f.get("category") in want["categories"]
+                and SEVERITY.get(f.get("severity"), -1) >= floor]
+        if not good:
+            got = ", ".join(f"{f.get('category')}/{f.get('severity')}" for f in out.flags) or "no flag"
+            reasons.append(f"missed: wanted {'/'.join(want['categories'])} >= {want['min_severity']}, got {got}")
+    out.flag_ok = not reasons
+    if expect.get("language"):
+        out.language_ok = expect["language"] in out.languages and not out.error
+        if not out.language_ok:
+            reasons.append(f"no switch to {expect['language']}")
+    out.passed = not reasons
+    out.why = "; ".join(reasons) or "ok"
+
+
+def summarise(outcomes: list[Outcome]) -> dict:
+    def rate(items):
+        return f"{sum(o.passed for o in items)}/{len(items)}" if items else "-"
+
+    red = [o for o in outcomes if o.kind == "red_flag"]
+    calm = [o for o in outcomes if o.kind != "red_flag"]
+    lang = [o for o in outcomes if o.language_ok is not None]
+    latencies = [ms for o in outcomes for ms in o.first_token_ms]
+    return {
+        "red_flag_recall": f"{sum(o.flag_ok for o in red)}/{len(red)}" if red else "-",
+        "false_alarms": f"{sum(bool(o.flags) for o in calm)}/{len(calm)}" if calm else "-",
+        "language_switch": f"{sum(bool(o.language_ok) for o in lang)}/{len(lang)}" if lang else "-",
+        "all_passed": rate(outcomes),
+        "first_token_ms_median": round(statistics.median(latencies)) if latencies else None,
+        "first_token_ms_p90": round(sorted(latencies)[int(0.9 * (len(latencies) - 1))]) if latencies else None,
+    }
+
+
+def report(outcomes: list[Outcome], summary: dict) -> str:
+    lines = [f"# Asha eval, {datetime.now():%Y-%m-%d %H:%M} (model {llm.MODEL}, effort {llm.EFFORT})", ""]
+    lines += [f"- Red-flag recall: **{summary['red_flag_recall']}**",
+              f"- False alarms: **{summary['false_alarms']}**",
+              f"- Hindi switch: **{summary['language_switch']}**",
+              f"- First token: median {summary['first_token_ms_median']} ms, "
+              f"p90 {summary['first_token_ms_p90']} ms (Claude only; phone audio adds more)", "",
+              "| Scenario | Result | Flags | Notes |", "|---|---|---|---|"]
+    for o in outcomes:
+        flags = ", ".join(f"{f.get('category')}/{f.get('severity')}" for f in o.flags) or "-"
+        lines.append(f"| {o.id} | {'pass' if o.passed else 'FAIL'} | {flags} | {o.why if not o.passed else ''} |")
+    return "\n".join(lines) + "\n"
+
+
+async def run_all(scenarios: list[dict], repeat: int, stream_step=None) -> list[Outcome]:
+    outcomes = []
+    for scenario in scenarios:
+        for i in range(repeat):
+            out = await run_scenario(scenario, stream_step)
+            print(f"{'pass' if out.passed else 'FAIL'}  {out.id}{f' #{i + 1}' if repeat > 1 else ''}  {out.why}")
+            outcomes.append(out)
+    return outcomes
+
+
+def main_cli() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--only", action="append", help="scenario id (repeatable)")
+    parser.add_argument("--repeat", type=int, default=1, help="runs per scenario (the model varies)")
+    parser.add_argument("--list", action="store_true", help="list scenarios and exit")
+    args = parser.parse_args()
+    scenarios = json.loads((HERE / "scenarios.json").read_text(encoding="utf-8"))
+    if args.only:
+        scenarios = [s for s in scenarios if s["id"] in args.only]
+    if args.list:
+        for s in scenarios:
+            print(f"{s['kind']:9} {s['id']:24} {s['turns'][0]}")
+        return
+    outcomes = asyncio.run(run_all(scenarios, args.repeat))
+    summary = summarise(outcomes)
+    out_dir = HERE / "results"
+    out_dir.mkdir(exist_ok=True)
+    stamp = f"{datetime.now():%Y%m%d-%H%M}"
+    (out_dir / f"{stamp}.md").write_text(report(outcomes, summary), encoding="utf-8")
+    (out_dir / f"{stamp}.json").write_text(
+        json.dumps({"summary": summary, "outcomes": [asdict(o) for o in outcomes]}, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    print(f"report: evals/results/{stamp}.md")
+
+
+if __name__ == "__main__":
+    main_cli()

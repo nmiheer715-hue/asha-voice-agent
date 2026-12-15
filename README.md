@@ -76,6 +76,10 @@ ngrok http 8000
 
 In the Twilio console, set your number's "A call comes in" webhook to `https://<your-ngrok-url>/voice` (HTTP POST), then call the number.
 
+## How well it works
+
+Results go here once they are measured: red-flag recall and false alarms from the scripted eval, and pass rate, reply time and barge-in from about 20 real phone calls. See [evals/README.md](evals/README.md) for how they are measured, and [docs/architecture.md](docs/architecture.md) for diagrams of the system and of a red flag end to end.
+
 ## Hosting
 
 Judging needs an always-on server (not ngrok). `Dockerfile` runs one uvicorn worker (live calls are held in memory); `render.yaml` is a Render blueprint with a 1 GB disk at `/data` for the SQLite log and `profiles.json`. An always-on instance and a disk are paid on Render; any host that runs a Docker container with a persistent volume and a public https URL works. After deploying, set `PUBLIC_URL` and point the Twilio number's voice webhook at `https://<host>/voice`.
