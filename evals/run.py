@@ -17,6 +17,7 @@ Usage (from the repo root; this calls the Claude API and costs a little):
   .venv\\Scripts\\python.exe -m evals.run --rpm 8      # pace requests for a free tier
 LLM_PROVIDER in .env picks the model (claude or gemini), as for live calls.
   .venv\\Scripts\\python.exe -m evals.run --resume evals/results/<stamp>.json   # rerun only errored ones
+  .venv\\Scripts\\python.exe -m evals.run --resume latest   # newest report from the same model
 Results are written to evals/results/<timestamp>.md and .json. A run stops early when the
 API's daily quota is used up; resume it the next day with --resume.
 """
@@ -240,7 +241,8 @@ def main_cli() -> None:
     parser.add_argument("--only", action="append", help="scenario id (repeatable)")
     parser.add_argument("--repeat", type=int, default=1, help="runs per scenario (the model varies)")
     parser.add_argument("--list", action="store_true", help="list scenarios and exit")
-    parser.add_argument("--resume", type=Path, help="a results .json: keep its scored outcomes, rerun the rest")
+    parser.add_argument("--resume", help="a results .json, or 'latest' (newest for this model): "
+                                          "keep its scored outcomes, rerun the rest")
     parser.add_argument("--rpm", type=float, default=None,
                         help="max model requests per minute (default: 8 for gemini, unlimited for claude)")
     args = parser.parse_args()
@@ -252,7 +254,15 @@ def main_cli() -> None:
             print(f"{s['kind']:9} {s['id']:24} {s['turns'][0]}")
         return
     kept: list[Outcome] = []
+    if args.resume == "latest":
+        mine = [f for f in sorted((HERE / "results").glob("*.json"), reverse=True)
+                if json.loads(f.read_text(encoding="utf-8")).get("model") == llm.MODEL]
+        if not mine:
+            raise SystemExit(f"no earlier results for {llm.MODEL} to resume")
+        args.resume = mine[0]
     if args.resume:
+        args.resume = Path(args.resume)
+        print(f"resuming from {args.resume.name}")
         previous = json.loads(args.resume.read_text(encoding="utf-8"))
         if previous.get("model") not in (None, llm.MODEL):
             raise SystemExit(f"{args.resume} was run on {previous['model']}, not {llm.MODEL}; set GEMINI_MODEL to match.")
@@ -260,6 +270,10 @@ def main_cli() -> None:
         done_ids = {o.id for o in kept}
         scenarios = [s for s in scenarios if s["id"] not in done_ids]
         print(f"resuming: {len(kept)} scored outcomes kept, {len(scenarios)} scenarios to run")
+        if not scenarios:
+            print("ALL DONE: every scenario is already scored for this model.")
+            print(json.dumps(summarise(kept), indent=2))
+            return
     rpm = args.rpm if args.rpm is not None else (8 if llm.PROVIDER == "gemini" else 0)
     print(f"model {llm.PROVIDER}/{llm.MODEL}, {len(scenarios)} scenarios x {args.repeat}, rpm {rpm or 'unlimited'}",
           flush=True)
