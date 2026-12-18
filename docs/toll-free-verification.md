@@ -7,7 +7,7 @@ Personal fields (name, address, email, phone) are filled in by Miheer, not here.
 - Legal business name: your full legal name (sole proprietor, no registered company).
 - Company type: **Sole proprietor**.
 - Business website URL: must be live and mention Asha. Use the public GitHub repo page
-  (README) or the hosted app once deployed. Not available yet.
+  (README) or the hosted app once deployed: **https://github.com/nmiheer715-hue/asha-voice-agent**
 
 ## Use case
 - Use case category: **Account notifications** (closest fit; alternatives: "Customer care").
@@ -38,7 +38,7 @@ promotions, no links to buy anything. Asha escalates and never gives medical adv
   > opt out, HELP for help. Consent is not a condition of any purchase.
 
 - Opt-in proof URL: screenshot of the `/try` page with the consent box, hosted at a public URL
-  (e.g. an image in the public GitHub repo). Not available yet.
+  in the public repo: **https://github.com/nmiheer715-hue/asha-voice-agent/blob/main/docs/img/opt-in-consent.png**
 - Opt-in keywords: none (web form only). Help keyword: HELP. Opt-out: STOP (Twilio handles
   STOP/HELP replies automatically on toll-free numbers).
 - Opt-in confirmation / HELP reply: `Asha: elder check-in alerts for your family. Msg & data rates may apply. Reply STOP to opt out.`
