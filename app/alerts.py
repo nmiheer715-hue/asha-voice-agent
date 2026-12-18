@@ -89,7 +89,11 @@ def _now() -> str:
     return datetime.now(IST).strftime("%I:%M %p IST").lstrip("0")
 
 
+OPT_OUT = " Reply STOP to opt out."
+
+
 async def _text_family(profile: Profile, body: str) -> bool:
+    body += OPT_OUT  # carriers expect opt-out wording on toll-free texts
     try:
         result = await asyncio.to_thread(telephony.send_sms, profile.family_phone, body)
     except Exception:

@@ -184,8 +184,10 @@ escalates; without it, Ramesh's alert is texted to your phone)</span></label>
 {code_field}
 <input class="hp" name="website" tabindex="-1" autocomplete="off" aria-hidden="true">
 <label class="consent"><input type="checkbox" name="consent" value="yes" required>
-I agree to receive one demo call (up to {CALL_SECONDS // 60} minutes) and a few text messages at these numbers.
-Calls are not recorded; the numbers are kept only to enforce demo limits.</label>
+I agree to receive one demo call (up to {CALL_SECONDS // 60} minutes) and a few text messages
+(usually 1-3: an alert and a call summary) from Asha at these numbers. Msg &amp; data rates may apply. Reply STOP to opt out,
+HELP for help. Consent is not a condition of any purchase. Calls are not recorded; the numbers are kept only
+to enforce demo limits.</label>
 <button type="submit">Call me</button></form>
 <p class="sub">Asha escalates; it never diagnoses or gives medical advice.</p>
 </main></body></html>"""
