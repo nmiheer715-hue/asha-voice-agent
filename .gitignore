@@ -5,3 +5,6 @@ __pycache__/
 .pytest_cache/
 *.db
 data/
+
+# Private project notes (kept out of the public repo)
+CLAUDE.md
