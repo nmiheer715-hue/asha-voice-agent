@@ -33,6 +33,7 @@ PHONE_DAILY = 3  # calls per phone number per day
 PHONE_GAP = timedelta(minutes=2)  # between calls to the same number
 IP_HOURLY = 6
 CALL_SECONDS = int(os.getenv("JUDGE_CALL_SECONDS", "300"))  # hard cap per demo call
+DOCS_URL = "https://github.com/nmiheer715-hue/asha-voice-agent/blob/main/docs"  # terms and privacy pages
 
 TRIALS: dict[str, profiles.Profile] = {}  # demo call SID -> persona
 
@@ -183,11 +184,11 @@ escalates; without it, Ramesh's alert is texted to your phone)</span></label>
 <input id="family_phone" name="family_phone" type="tel" value="{html.escape(family_phone)}">
 {code_field}
 <input class="hp" name="website" tabindex="-1" autocomplete="off" aria-hidden="true">
-<label class="consent"><input type="checkbox" name="consent" value="yes" required>
+<label class="consent"><input type="checkbox" name="consent" value="yes" required><span>
 I agree to receive one demo call (up to {CALL_SECONDS // 60} minutes) and a few text messages
 (usually 1-3: an alert and a call summary) from Asha at these numbers. Msg &amp; data rates may apply. Reply STOP to opt out,
 HELP for help. Consent is not a condition of any purchase. Calls are not recorded; the numbers are kept only
-to enforce demo limits.</label>
+to enforce demo limits. <a href="{DOCS_URL}/terms.md">Terms</a> | <a href="{DOCS_URL}/privacy.md">Privacy</a></span></label>
 <button type="submit">Call me</button></form>
 <p class="sub">Asha escalates; it never diagnoses or gives medical advice.</p>
 </main></body></html>"""
