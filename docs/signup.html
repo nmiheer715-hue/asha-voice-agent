@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign up for Asha check-in alerts</title>
+<link rel="stylesheet" href="site.css"></head>
+<body><main>
+<nav><a class="brand" href="./">Asha</a><a href="signup.html">Sign up</a><a href="terms.html">Terms</a><a href="privacy.html">Privacy</a></nav>
+
+<h1>Sign up for Asha check-in alerts</h1>
+<p class="sub">Asha calls your parent for a short daily check-in and texts you if something sounds wrong.</p>
+
+<form class="card" id="signup">
+<label for="parent">Your parent's name</label>
+<input id="parent" name="parent" type="text" required>
+<label for="parent_phone">Your parent's phone number (Asha calls this number)</label>
+<input id="parent_phone" name="parent_phone" type="tel" placeholder="+91 98450 00000" required>
+<label for="phone">Your mobile number (Asha texts alerts here)</label>
+<input id="phone" name="phone" type="tel" placeholder="+1 415 555 0100" required>
+<label class="consent"><input type="checkbox" name="consent" value="yes" required><span>
+I agree to receive automated text messages from Asha at the number above: an alert when Asha hears a red flag on a
+check-in call, and a short summary after each call. Usually 1-3 messages per call. Msg &amp; data rates may apply.
+Reply STOP to opt out at any time, HELP for help. Consent is not a condition of any purchase.
+<a href="terms.html">Terms</a> | <a href="privacy.html">Privacy policy</a></span></label>
+<button type="submit">Yes, sign me up</button>
+<p class="msg" id="done" hidden>Thank you. Asha is in a closed pilot during the Twilio hackathon, so public sign-ups are
+not open yet and nothing you typed was saved. Pilot families are enrolled directly; hackathon judges use the demo page.</p>
+</form>
+<script>
+document.getElementById('signup').addEventListener('submit', function (e) {
+  e.preventDefault(); document.getElementById('done').hidden = false;
+});
+</script>
+
+<footer>&copy; 2026 Miheer Nikam, doing business as Asha &middot; <a href="terms.html">Terms</a> &middot;
+<a href="privacy.html">Privacy policy</a></footer>
+</main></body></html>
