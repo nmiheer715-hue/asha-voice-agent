@@ -355,6 +355,7 @@ class CallSession:
         self.interrupt_note = ""
         self.end_requested = False
         self.caller_turns: list[str] = []  # what the caller said, without system notes
+        self.flagged_turn = 0  # the caller turn in which the last alert was sent
         self.summary: tuple[str, bool] | None = None  # sent once, when the call really ends
         self.handing_off = False  # once set, the call is moving to the family conference
         self.silence_task: asyncio.Task | None = None
@@ -431,6 +432,7 @@ class CallSession:
             return json.dumps({"INVALID_INPUT": error}), True
         args = call.input
         if call.name == "flag_red_alert":
+            self.flagged_turn = len(self.caller_turns)
             status = await alerts.red_flag(
                 self.profile, self.call_sid, args["category"], args["severity"], args["summary"]
             )
@@ -438,9 +440,7 @@ class CallSession:
                 status += " " + await self.call_family(args["summary"])
             return status, False
         if call.name == "switch_language":
-            self.language = args["language"]
-            await self.send({"type": "language", "ttsLanguage": self.language,
-                             "transcriptionLanguage": self.language})
+            await self.set_language(args["language"])
             return f"Speech language is now {llm.LANGUAGES[self.language]}.", False
         if call.name == "end_call":
             refusal = llm.end_call_refusal(args["reason"], self.caller_turns)
@@ -502,6 +502,7 @@ class CallSession:
                 await asyncio.shield(self.run_tools_and_commit(done))
             filler_task.cancel()
             self.failures = 0
+            self.keep_promise("".join(spoken))
             await self.send_text("", last=True)
             if self.end_requested:
                 self.end_task = asyncio.create_task(
@@ -510,11 +511,36 @@ class CallSession:
                 self.arm_silence("".join(spoken))
         except asyncio.CancelledError:
             filler_task.cancel()
+            self.keep_promise("".join(spoken))
             raise
         except Exception:
             filler_task.cancel()
+            self.keep_promise("".join(spoken))
             log.exception("LLM reply failed")
             await self.turn_failed()
+
+    def keep_promise(self, spoken: str) -> None:
+        """If Asha said the family is being told but no alert went out this turn, check and send it."""
+        if self.flagged_turn == len(self.caller_turns) or not llm.promises_alert(spoken, self.profile):
+            return
+        messages = list(self.messages)
+        if not messages or messages[-1]["role"] != "assistant":  # interrupted: not in the history yet
+            messages.append({"role": "assistant", "content": spoken})
+        # In the background: speaking over Asha, or hanging up, must not cancel an alert.
+        _spawn(self._keep_promise(messages, len(self.caller_turns)))
+
+    async def _keep_promise(self, messages: list[dict], turn: int) -> None:
+        heard = self.caller_turns[-1] if self.caller_turns else ""
+        try:
+            async with asyncio.timeout(LLM_TIMEOUT):
+                call = await llm.check_promise(self.system, messages, heard)
+        except TimeoutError:
+            call = llm.unclear_alert(heard)
+        if call is None or self.flagged_turn >= turn:
+            return
+        log.warning("alert was promised but not sent; sending it now")
+        status, _ = await self.run_tool(call)
+        self.pending_notes.append(f"[System note: the family alert has now been sent. {status}]")
 
     async def turn_failed(self) -> None:
         """Claude failed or timed out: ask again, or after repeated failures apologise and hang up."""
@@ -603,6 +629,16 @@ class CallSession:
         if not self.handing_off:
             self.end_task = None
 
+    async def follow_language(self, said: str) -> None:
+        """Switch to the Hindi voice as soon as the caller speaks Hindi; the model can forget to."""
+        if self.language != "hi-IN" and llm.speaks_hindi(said):
+            await self.set_language("hi-IN")
+            self.pending_notes.append(llm.HINDI_NOTE)
+
+    async def set_language(self, code: str) -> None:
+        self.language = code
+        await self.send({"type": "language", "ttsLanguage": code, "transcriptionLanguage": code})
+
     def deliver_summary(self) -> None:
         """Log and text the summary once. Not at end_call: the caller may still speak up and carry on."""
         if self.summary is None:
@@ -638,6 +674,7 @@ async def relay(ws: WebSocket) -> None:
                 log.info("caller: %s", msg.get("voicePrompt"))
                 session.nudges = 0
                 session.caller_turns.append(msg.get("voicePrompt", ""))
+                await session.follow_language(msg.get("voicePrompt", ""))
                 session.add_user_turn(msg.get("voicePrompt", ""))
                 await session.start_reply()
             elif kind == "interrupt":

@@ -577,3 +577,88 @@ def test_hanging_up_during_the_goodbye_still_sends_the_summary(monkeypatch, sent
 
 def test_greeting_does_not_claim_the_call_is_recorded():
     assert "record" not in (main.WELCOME + main.WELCOME_INBOUND).lower()
+
+
+@pytest.mark.parametrize("said, promised", [
+    ("A fall is serious, and I am telling Ramesh about this right away.", True),
+    ("I'm going to let Ramesh know about this so he can check in on you.", True),
+    ("Okay, I am letting Ramesh know. Are you safe?", True),
+    ("Your son has been told.", True), ("I will inform your family.", True),
+    ("Main Ramesh ko abhi bata rahi hoon.", True), ("मैं रमेश को अभी बता रही हूँ।", True),
+    ("Did you take your morning tablet?", False), ("Ramesh will hear how you are doing. Goodbye!", False),
+    ("आपने दवाई ली?", False), ("Is there anything else?", False),
+])
+def test_promises_alert(said, promised):
+    assert llm.promises_alert(said, profiles.DEMO) is promised
+
+
+def fell_on_the_stairs(monkeypatch, *steps, before_close=lambda fake: None):
+    fake = script(*steps)
+    monkeypatch.setattr(llm, "stream_step", fake)
+    with TestClient(main.app) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": ELDER}))
+            ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "I fell on the stairs", "last": True}))
+            spoken = "".join(m["token"] for m in read_until_last(ws))
+            before_close(fake)
+    return fake, spoken
+
+
+PROMISE = (["I am telling Ramesh about this right away."], [])
+
+
+def test_promised_alert_is_sent_by_the_model_when_reminded(monkeypatch, sent, with_family):
+    flag = llm.ToolCall("t", "flag_red_alert", {"category": "fall", "severity": "medium", "summary": "Fell on the stairs."})
+    fake, spoken = fell_on_the_stairs(monkeypatch, PROMISE, ([], [flag]),
+                                      before_close=lambda f: wait_for(lambda: sent["sms"]))
+    assert "no alert was sent" in fake.calls[1][-1]["content"] and "System note" not in spoken
+    assert len(sent["sms"]) == 1 and "Fell on the stairs." in sent["sms"][0][1]
+
+
+def test_promised_alert_is_sent_anyway_when_the_model_will_not(monkeypatch, sent, with_family):
+    fell_on_the_stairs(monkeypatch, PROMISE, (["I have told him."], []),
+                       before_close=lambda f: wait_for(lambda: sent["sms"]))
+    assert len(sent["sms"]) == 1 and "I fell on the stairs" in sent["sms"][0][1]
+
+
+def test_no_alert_when_nothing_is_wrong(monkeypatch, sent, with_family):
+    fake, _ = fell_on_the_stairs(monkeypatch, (["I'll let Ramesh know you are well!"], []), (["OK"], []),
+                                 before_close=lambda f: wait_for(lambda: len(f.calls) == 2))
+    assert not sent["sms"]
+
+
+def test_a_sent_alert_is_not_checked_again(monkeypatch, sent, with_family):
+    flag = llm.ToolCall("t", "flag_red_alert", {"category": "fall", "severity": "medium", "summary": "Fell."})
+    fake, _ = fell_on_the_stairs(monkeypatch, ([], [flag]), PROMISE)
+    assert len(fake.calls) == 2 and len(sent["sms"]) == 1
+
+
+def test_model_failure_during_the_check_still_sends_the_alert(monkeypatch, sent):
+    async def broken(system, messages):
+        raise RuntimeError("down")
+        yield
+    call = asyncio.run(llm.check_promise("s", [{"role": "assistant", "content": "x"}], "I fell", broken))
+    assert call.name == "flag_red_alert" and "I fell" in call.input["summary"]
+
+
+@pytest.mark.parametrize("said, hindi", [
+    ("Main kal raat bathroom mein gir gayi", True), ("मैं गिर गई", True), ("Hindi mein baat karo", True),
+    ("Can you speak in Hindi please?", True), ("Haan, with my tea.", False), ("I feel fine, accha.", False),
+    ("I slipped in the bathroom this morning and my hip hurts.", False), ("My friend teaches Hindi.", False),
+])
+def test_speaks_hindi(said, hindi):
+    assert llm.speaks_hindi(said) is hindi
+
+
+def test_hindi_caller_gets_the_hindi_voice_without_the_model_asking(monkeypatch):
+    fake = script((["Theek hai."], []))
+    monkeypatch.setattr(llm, "stream_step", fake)
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
+        for _ in range(2):
+            ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "मैं गिर गई", "last": True}))
+            msgs = read_until_last(ws)
+            if len(fake.calls) == 1:
+                assert msgs[0] == {"type": "language", "ttsLanguage": "hi-IN", "transcriptionLanguage": "hi-IN"}
+        assert all(m["type"] != "language" for m in msgs)
+    assert "Reply in Hindi" in fake.calls[0][-1]["content"]

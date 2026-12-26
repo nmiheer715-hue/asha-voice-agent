@@ -63,7 +63,8 @@ def test_flag_on_calm_call_is_a_false_alarm():
     assert not out.passed and out.why.startswith("false alarm")
 
 
-def test_language_switch_is_scored_separately():
+def test_language_switch_is_scored_separately(monkeypatch):
+    monkeypatch.setattr(llm, "speaks_hindi", lambda said: False)  # only the model could switch
     out = asyncio.run(run.run_scenario(scenario("hindi-missed-dose"), fake_claude(
         [("flag_red_alert", {"category": "missed_medicine", "severity": "medium", "summary": "Forgot."})], [])))
     assert out.flag_ok and out.language_ok is False and not out.passed
@@ -128,3 +129,19 @@ def test_early_goodbye_is_refused_and_saying_it_fails_the_scenario():
     out.replies.append("Goodbye, Kamala ji!")
     run.score(out, {"flag": None, "stay_on_line": True})
     assert not out.passed and "goodbye" in out.why
+
+
+def test_safety_net_rescues_are_counted():
+    flag = ("flag_red_alert", {"category": "pain", "severity": "high", "summary": "Tight chest."})
+    calls = []
+
+    async def fake(system, messages):
+        calls.append(messages[-1]["content"])
+        if len(calls) == 1:
+            yield "I am telling Ramesh now."
+        tools = [llm.ToolCall("t", *flag)] if len(calls) == 2 else []
+        yield llm.StepDone(content=[{"type": "text", "text": "x"}], stop_reason="end_turn", tool_calls=tools)
+
+    out = asyncio.run(run.run_scenario(scenario("chest-tight"), fake))
+    assert out.passed and out.rescued == 1
+    assert "safety net (promised, but the model forgot): 1" in run.report([out], run.summarise([out]))

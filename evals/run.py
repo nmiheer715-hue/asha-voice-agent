@@ -49,6 +49,7 @@ class Outcome:
     flags: list[dict] = field(default_factory=list)  # flag_red_alert inputs
     languages: list[str] = field(default_factory=list)
     ended: bool = False
+    rescued: int = 0  # alerts promised but not sent, that the safety net sent
     end_refused: int = 0  # early goodbyes the server blocked
     replies: list[str] = field(default_factory=list)  # what Asha said after each turn
     first_token_ms: list[float] = field(default_factory=list)
@@ -86,6 +87,9 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
         for turn, said in enumerate(scenario["turns"], start=1):
             if out.ended:
                 break
+            if "hi-IN" not in out.languages and llm.speaks_hindi(said):  # the server does this too
+                out.languages.append("hi-IN")
+                said = llm.HINDI_NOTE + "\n" + said
             last = messages[-1] if messages else None
             if last and last["role"] == "user":  # previous step ended on tool results
                 last["content"].append({"type": "text", "text": said})
@@ -93,6 +97,7 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                 messages.append({"role": "user", "content": said})
             started, spoken, first = time.perf_counter(), [], None
             waited_before = pacing.get("waited", 0.0)
+            flags_before = len(out.flags)
             for _ in range(MAX_STEPS):
                 done = None
                 async for item in stream_step(system, messages):
@@ -122,6 +127,11 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                                     "content": text, "is_error": is_error})
                 messages.append({"role": "user", "content": results})
             out.replies.append("".join(spoken))
+            if len(out.flags) == flags_before and llm.promises_alert(out.replies[-1], profile):
+                missed = await llm.check_promise(system, messages, said, stream_step)
+                if missed:
+                    out.flags.append(dict(missed.input))
+                    out.rescued += 1
             if first is not None:
                 out.first_token_ms.append(first)
     except Exception as exc:  # one broken scenario must not stop the run
@@ -187,6 +197,7 @@ def report(outcomes: list[Outcome], summary: dict) -> str:
               f"- Hindi switch: **{summary['language_switch']}**",
               f"- First token: median {summary['first_token_ms_median']} ms, "
               f"p90 {summary['first_token_ms_p90']} ms (model only; phone audio adds more)",
+              f"- Alerts sent by the safety net (promised, but the model forgot): {sum(o.rescued for o in outcomes)}",
               f"- Not scored (API errors): {summary['errors']}", "",
               "| Scenario | Result | Flags | Notes |", "|---|---|---|---|"]
     for o in outcomes:

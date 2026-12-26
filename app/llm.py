@@ -6,7 +6,9 @@ history is always kept in Anthropic's block format; the Gemini path converts it.
 """
 
 import json
+import logging
 import os
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +17,7 @@ import anthropic
 
 from app.profiles import Profile
 
+log = logging.getLogger("llm")
 PROVIDER = os.getenv("LLM_PROVIDER", "claude").lower()
 if PROVIDER == "gemini":
     MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
@@ -111,6 +114,24 @@ TOOLS = [
 ]
 
 
+HINDI_WORDS = {"hai", "hain", "hoon", "nahi", "nahin", "mujhe", "mera", "meri", "mein", "maine", "aap", "aapko",
+               "kal", "aaj", "raat", "subah", "gir", "gaya", "gayi", "thi", "kya", "theek", "thik", "accha",
+               "achha", "dawai", "dawa", "goli", "bhool", "dard", "bahut", "baat", "karo", "kijiye", "haan",
+               "abhi", "khana", "khaya", "liya", "lee", "ko", "ki", "ka", "se", "bhi", "aur", "toh", "ho", "raha", "rahi"}
+HINDI_NOTE = "[System note: the caller is speaking Hindi, so your voice is now Hindi. Reply in Hindi.]"
+
+
+def speaks_hindi(text: str) -> bool:
+    """True if the caller is speaking (or asking for) Hindi, in Devanagari or Roman letters."""
+    if re.search(r"[\u0900-\u097F]", text):
+        return True
+    words = re.findall(r"[a-z]+", text.lower())
+    hindi = [w for w in words if w in HINDI_WORDS]
+    # A stray "haan" or "accha" in an English sentence is not a language change.
+    return len(set(hindi)) >= 3 and len(hindi) * 3 >= len(words) or bool(
+        re.search(r"\bhindi (?:me|mein|main|please)\b|\b(?:speak|talk|switch|say it)\b.{0,12}\bhindi\b", text, re.I))
+
+
 def trails_off(text: str) -> bool:
     """True if the caller was cut off mid-sentence, e.g. "I have taken my tablets, so"."""
     text = text.strip()
@@ -188,7 +209,13 @@ question. If their words stop in the middle of a thought, such as "I took my tab
 like "Yes, go on, I'm listening" and nothing else.
 
 Red flags: if they mention a fall, pain, chest discomfort, breathing trouble, dizziness, confusion, \
-or a missed medicine, call flag_red_alert at once. A medicine taken late still counts as taken: \
+a missed medicine, or not eating or drinking, call flag_red_alert at once, before you reply. These count too:
+- Confusion: they do not know what day it is, who you are, or whether they took their medicines. Do not just \
+answer or move on: flag it.
+- Not eating: they skipped meals, have no appetite, or are living on tea or biscuits. Use category other.
+Only {profile.elder_name}'s own health counts, not a friend's or a neighbour's, and not a problem that is over.
+Never say {profile.family_name} is being told, or will be told about a problem, unless you called \
+flag_red_alert for it. Saying it does not send anything: only the tool does. A medicine taken late still counts as taken: \
 flag missed_medicine only when a dose was not taken at all. Then stay calm, reassure them that \
 {profile.family_name} is being told, ask if they are safe right now, and keep them talking. \
 If someone may be in danger right now, tell them to call 112 or a neighbour.
@@ -257,6 +284,66 @@ async def _claude_step(system: str, messages: list[dict]) -> AsyncIterator[str |
         final = await stream.get_final_message()
     calls = [ToolCall(b.id, b.name, b.input) for b in final.content if b.type == "tool_use"]
     yield StepDone(content=final.content, stop_reason=final.stop_reason, tool_calls=calls)
+
+
+# --- Safety net: a promise to tell the family must really send an alert ------------
+
+_TELL = r"(?:tell|told|inform|alert|notif|messag|text|call|phon|contact|let|get|updat)\w*"
+_TOLD = r"(?:told|informed|know|knows|notified|alerted|aware|on the line)"
+_TELL_HINDI = r"(?:bata|bol|khabar|inform|phone|call|बता|बोल|खबर|ख़बर|सूचि|फोन|फ़ोन|कॉल)"
+PROMISE_CHECK = (
+    "[System note: you told the caller that the family is being told, but no alert was sent in this turn. "
+    "Look at what the caller said. If they reported a problem that has not been flagged yet, call "
+    "flag_red_alert now. If nothing is wrong, or it was already flagged, reply with exactly: OK]"
+)
+
+
+def promises_alert(spoken: str, profile: Profile) -> bool:
+    """True if Asha's words may tell the caller that the family is being told (English or Hindi).
+
+    Deliberately broad: a match only triggers check_promise, which decides.
+    """
+    who = rf"(?:{re.escape(profile.family_name)}|your (?:family|{re.escape(profile.family_relation)}))"
+    gap = r"\W+(?:\w+\W+){0,4}?"
+    return bool(re.search(rf"\b{_TELL}{gap}{who}\b|\b{who}{gap}{_TOLD}\b", spoken, re.I)
+                or re.search(rf"(?:^|\s)(?:ko|को)\s+(?:\S+\s+){{0,3}}?{_TELL_HINDI}", spoken, re.I))
+
+
+async def check_promise(system: str, messages: list[dict], heard: str, step=None) -> ToolCall | None:
+    """Return the alert Asha promised but did not send, or None if none is due.
+
+    If the model cannot give a clear answer, an alert goes out anyway: a needless text to the
+    family is better than a parent who believes help is coming when nobody was told.
+    """
+    messages = list(messages)
+    if messages and messages[-1]["role"] == "user":
+        content = messages[-1]["content"]
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+        messages[-1] = {"role": "user", "content": blocks + [{"type": "text", "text": PROMISE_CHECK}]}
+    else:
+        messages.append({"role": "user", "content": PROMISE_CHECK})
+    text, calls = "", []
+    try:
+        async for item in (step or stream_step)(system, messages):
+            if isinstance(item, StepDone):
+                calls = item.tool_calls
+            else:
+                text += item
+    except Exception:
+        log.exception("promise check failed; sending the alert anyway")
+    for call in calls:
+        if call.name == "flag_red_alert" and validate_tool_input(call.name, call.input) is None:
+            return call
+    if not calls and text.strip().strip(".!\"'").upper() == "OK":
+        return None
+    return unclear_alert(heard)
+
+
+def unclear_alert(heard: str) -> ToolCall:
+    return ToolCall("safety-net", "flag_red_alert", {
+        "category": "other", "severity": "medium",
+        "summary": f'Asha was told something that may need attention: "{heard[:200]}"',
+    })
 
 
 # --- Gemini (OpenAI-compatible endpoint) ---------------------------------------
