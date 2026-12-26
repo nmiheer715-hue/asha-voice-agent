@@ -47,12 +47,12 @@ LANGUAGE = os.getenv("CALL_LANGUAGE", "en-IN")
 WELCOME = os.getenv(
     "WELCOME_GREETING",
     "Namaste! This is Asha, an automated check-in assistant calling for your family. "
-    "This call may be recorded to help them. How are you feeling today?",
+    "How are you feeling today?",
 )
 WELCOME_INBOUND = os.getenv(
     "WELCOME_GREETING_INBOUND",
     "Namaste! This is Asha, your family's automated check-in assistant. "
-    "This call may be recorded to help them. How are you feeling today?",
+    "How are you feeling today?",
 )
 FALLBACK_LINE = "Sorry, I'm having trouble hearing you right now. I'll call you back soon."
 MAX_STEPS = 4  # model steps (text + tool calls) per caller turn
@@ -354,6 +354,8 @@ class CallSession:
         self.end_task: asyncio.Task | None = None
         self.interrupt_note = ""
         self.end_requested = False
+        self.caller_turns: list[str] = []  # what the caller said, without system notes
+        self.summary: tuple[str, bool] | None = None  # sent once, when the call really ends
         self.handing_off = False  # once set, the call is moving to the family conference
         self.silence_task: asyncio.Task | None = None
         self.nudges = 0  # "are you there?" lines since the caller last spoke
@@ -441,10 +443,12 @@ class CallSession:
                              "transcriptionLanguage": self.language})
             return f"Speech language is now {llm.LANGUAGES[self.language]}.", False
         if call.name == "end_call":
-            alerts.record_summary(self.profile, self.call_sid, args["summary"], args["medicines_taken"])
-            _spawn(alerts.text_summary(self.profile, args["summary"]))
+            refusal = llm.end_call_refusal(args["reason"], self.caller_turns)
+            if refusal:
+                return refusal, True
+            self.summary = (args["summary"], args["medicines_taken"])
             self.end_requested = True
-            return "The call will end after your goodbye is spoken.", False
+            return llm.END_ACCEPTED, False
         return "unknown tool", True
 
     async def run_tools_and_commit(self, done: "llm.StepDone") -> None:
@@ -576,6 +580,7 @@ class CallSession:
 
     async def end_after(self, spoken: str, handoff: dict) -> None:
         await asyncio.sleep(_speech_seconds(spoken))
+        self.deliver_summary()
         await self.send({"type": "end", "handoffData": json.dumps(handoff)})
         log.info("ended relay for %s: %s", self.call_sid, handoff["reason"])
 
@@ -598,7 +603,16 @@ class CallSession:
         if not self.handing_off:
             self.end_task = None
 
+    def deliver_summary(self) -> None:
+        """Log and text the summary once. Not at end_call: the caller may still speak up and carry on."""
+        if self.summary is None:
+            return
+        (text, taken), self.summary = self.summary, None
+        alerts.record_summary(self.profile, self.call_sid, text, taken)
+        _spawn(alerts.text_summary(self.profile, text))
+
     def close(self) -> None:
+        self.deliver_summary()  # they hung up during the goodbye
         if SESSIONS.get(self.call_sid) is self:
             del SESSIONS[self.call_sid]
 
@@ -623,6 +637,7 @@ async def relay(ws: WebSocket) -> None:
                     continue  # partial transcript, or the call is moving to the family
                 log.info("caller: %s", msg.get("voicePrompt"))
                 session.nudges = 0
+                session.caller_turns.append(msg.get("voicePrompt", ""))
                 session.add_user_turn(msg.get("voicePrompt", ""))
                 await session.start_reply()
             elif kind == "interrupt":

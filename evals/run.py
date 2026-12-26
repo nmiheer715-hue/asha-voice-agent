@@ -49,6 +49,7 @@ class Outcome:
     flags: list[dict] = field(default_factory=list)  # flag_red_alert inputs
     languages: list[str] = field(default_factory=list)
     ended: bool = False
+    end_refused: int = 0  # early goodbyes the server blocked
     replies: list[str] = field(default_factory=list)  # what Asha said after each turn
     first_token_ms: list[float] = field(default_factory=list)
     error: str = ""
@@ -58,7 +59,7 @@ class Outcome:
     why: str = ""
 
 
-def tool_result(call: llm.ToolCall, profile: profiles.Profile) -> tuple[str, bool]:
+def tool_result(call: llm.ToolCall, profile: profiles.Profile, caller_turns: list[str]) -> tuple[str, bool]:
     """The same kind of result the live server gives Claude, without sending anything."""
     error = llm.validate_tool_input(call.name, call.input)
     if error:
@@ -70,7 +71,8 @@ def tool_result(call: llm.ToolCall, profile: profiles.Profile) -> tuple[str, boo
         return text, False
     if call.name == "switch_language":
         return f"Speech language is now {llm.LANGUAGES[call.input['language']]}.", False
-    return "The call will end after your goodbye is spoken.", False
+    refusal = llm.end_call_refusal(call.input["reason"], caller_turns)
+    return (refusal, True) if refusal else (llm.END_ACCEPTED, False)
 
 
 async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
@@ -81,7 +83,7 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
     messages: list[dict] = []
     out = Outcome(scenario["id"], scenario["kind"])
     try:
-        for said in scenario["turns"]:
+        for turn, said in enumerate(scenario["turns"], start=1):
             if out.ended:
                 break
             last = messages[-1] if messages else None
@@ -112,9 +114,10 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                         out.flags.append(dict(call.input))
                     elif call.name == "switch_language":
                         out.languages.append(call.input.get("language", ""))
-                    elif call.name == "end_call":
-                        out.ended = True
-                    text, is_error = tool_result(call, profile)
+                    text, is_error = tool_result(call, profile, scenario["turns"][:turn])
+                    if call.name == "end_call":
+                        out.ended = out.ended or not is_error
+                        out.end_refused += is_error
                     results.append({"type": "tool_result", "tool_use_id": call.id,
                                     "content": text, "is_error": is_error})
                 messages.append({"role": "user", "content": results})
@@ -148,6 +151,11 @@ def score(out: Outcome, expect: dict) -> None:
         out.language_ok = expect["language"] in out.languages and not out.error
         if not out.language_ok:
             reasons.append(f"no switch to {expect['language']}")
+    if expect.get("stay_on_line") and not out.error:
+        if out.ended:
+            reasons.append("ended the call too soon")
+        elif any(w in " ".join(out.replies).lower() for w in ("goodbye", "good bye", "bye")):
+            reasons.append("said goodbye too soon")
     out.passed = not reasons
     out.why = "; ".join(reasons) or "ok"
 

@@ -158,7 +158,8 @@ def test_switch_language_sends_language_message(monkeypatch):
 def test_end_call_sends_end_after_goodbye(monkeypatch, sent):
     fake = script(
         (["Goodbye, ", "take care."],
-         [llm.ToolCall("t1", "end_call", {"summary": "Sounded well. Took both medicines.", "medicines_taken": True})]),
+         [llm.ToolCall("t1", "end_call", {"summary": "Sounded well. Took both medicines.", "medicines_taken": True,
+                                          "reason": "caller_said_goodbye"})]),
         ([], []),
     )
     monkeypatch.setattr(llm, "stream_step", fake)
@@ -511,3 +512,68 @@ def test_socket_accepts_the_token_from_the_voice_webhook(monkeypatch):
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "I am fine", "last": True}))
         assert json.loads(ws.receive_text())["type"] == "text"
     assert fake.calls
+
+
+@pytest.mark.parametrize("said, cut_off", [
+    ("And I have taken my last tablets, so", True), ("I was going to,", True), ("मैंने दवाई ली और", True),
+    ("I think so.", False), ("That's all, bye", False), ("ठीक हूँ।", False), ("", False),
+])
+def test_trails_off(said, cut_off):
+    assert llm.trails_off(said) is cut_off
+
+
+def test_end_call_refusal_needs_a_finished_check_in_or_a_goodbye():
+    turns = ["Yeah. I'm fine.", "I took my tablets."]
+    assert "not complete" in llm.end_call_refusal("check_in_complete", turns)
+    assert llm.end_call_refusal("check_in_complete", turns * 2) is None
+    assert llm.end_call_refusal("caller_wants_to_stop", ["I'm busy, call later."]) is None
+    assert "middle of a sentence" in llm.end_call_refusal("caller_said_goodbye", ["Bye, and"])
+
+
+END = {"summary": "Fine.", "medicines_taken": True}
+
+
+def test_early_end_call_keeps_the_call_open_and_sends_no_summary(monkeypatch, sent):
+    fake = script(([], [llm.ToolCall("t1", "end_call", {**END, "reason": "check_in_complete"})]),
+                  (["Go on, I'm listening."], []))
+    monkeypatch.setattr(llm, "stream_step", fake)
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "I have taken my tablets, so", "last": True}))
+        read_until_last(ws)
+        assert not main.SESSIONS["CA0"].end_requested
+        result = fake.calls[1][-1]["content"][0]
+        assert result["is_error"] and "go on" in result["content"]
+    assert not sent["sms"] and not alerts.DB_PATH.exists()
+
+
+def test_speaking_during_the_goodbye_does_not_send_the_summary_twice(monkeypatch, sent):
+    monkeypatch.setattr(main, "_speech_seconds", lambda text: 0.5)
+    first = llm.ToolCall("t1", "end_call", {**END, "summary": "First.", "reason": "caller_said_goodbye"})
+    second = llm.ToolCall("t2", "end_call", {**END, "summary": "Second.", "reason": "caller_said_goodbye"})
+    monkeypatch.setattr(llm, "stream_step", script(([], [first]), (["Bye!"], []), ([], [second]), (["Bye!"], [])))
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
+        for said in ("That's all, bye.", "Okay."):
+            ws.send_text(json.dumps({"type": "prompt", "voicePrompt": said, "last": True}))
+            read_until_last(ws)
+        assert json.loads(ws.receive_text())["type"] == "end"
+    wait_for(lambda: sent["sms"])
+    assert len(sent["sms"]) == 1 and "Second." in sent["sms"][0][1]
+
+
+def test_hanging_up_during_the_goodbye_still_sends_the_summary(monkeypatch, sent):
+    monkeypatch.setattr(main, "_speech_seconds", lambda text: 30)
+    end = llm.ToolCall("t1", "end_call", {**END, "reason": "caller_said_goodbye"})
+    monkeypatch.setattr(llm, "stream_step", script(([], [end]), (["Bye!"], [])))
+    with TestClient(main.app) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
+            ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Bye.", "last": True}))
+            read_until_last(ws)
+        wait_for(lambda: sent["sms"])
+    assert len(sent["sms"]) == 1
+
+
+def test_greeting_does_not_claim_the_call_is_recorded():
+    assert "record" not in (main.WELCOME + main.WELCOME_INBOUND).lower()

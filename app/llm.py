@@ -28,6 +28,12 @@ GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 CATEGORIES = ["fall", "pain", "dizziness", "confusion", "missed_medicine", "breathing", "other"]
 LANGUAGES = {"en-IN": "English", "hi-IN": "Hindi"}
 
+END_REASONS = ("caller_said_goodbye", "caller_wants_to_stop", "check_in_complete", "someone_else_answered")
+MIN_TURNS_TO_COMPLETE = 4  # feeling, medicines, food, anything else
+# A caller turn ending on one of these (with no full stop) was cut off by a pause.
+TRAILING_WORDS = {"so", "and", "but", "because", "or", "also", "um", "uh", "the", "my", "to", "i",
+                  "aur", "lekin", "toh", "kyunki", "magar", "और", "लेकिन", "तो", "क्योंकि", "मगर"}
+
 TOOLS = [
     {
         "name": "flag_red_alert",
@@ -75,8 +81,9 @@ TOOLS = [
     {
         "name": "end_call",
         "description": (
-            "End the call after you have said goodbye in the same turn. Use it when the check-in "
-            "is complete or the person wants to stop."
+            "Ask to end the call. Call it BEFORE saying goodbye: if it is accepted, say one short "
+            "goodbye; if it is refused, do not say goodbye and carry on with the check-in. "
+            "Never use it while the person may still have something to say."
         ),
         "strict": True,
         "eager_input_streaming": True,
@@ -89,12 +96,43 @@ TOOLS = [
                     "missed, anything notable.",
                 },
                 "medicines_taken": {"type": "boolean"},
+                "reason": {
+                    "type": "string",
+                    "enum": list(END_REASONS),
+                    "description": "caller_said_goodbye: they said bye or that there is nothing else. "
+                    "caller_wants_to_stop: they asked to stop or are busy. check_in_complete: every step "
+                    "of the check-in is done. someone_else_answered: the person is not available.",
+                },
             },
-            "required": ["summary", "medicines_taken"],
+            "required": ["summary", "medicines_taken", "reason"],
             "additionalProperties": False,
         },
     },
 ]
+
+
+def trails_off(text: str) -> bool:
+    """True if the caller was cut off mid-sentence, e.g. "I have taken my tablets, so"."""
+    text = text.strip()
+    if text.endswith(("...", "…", ",", "-")):
+        return True
+    if not text or text.endswith((".", "?", "!", "।")):
+        return False
+    return text.lower().split()[-1] in TRAILING_WORDS
+
+
+def end_call_refusal(reason: str, caller_turns: list[str]) -> str | None:
+    """Why the call must not end yet, or None. A model's early goodbye can cut off a red flag."""
+    if caller_turns and trails_off(caller_turns[-1]):
+        return ("REFUSED: the caller was in the middle of a sentence. Do not say goodbye. "
+                "Gently ask them to go on.")
+    if reason == "check_in_complete" and len(caller_turns) < MIN_TURNS_TO_COMPLETE:
+        return ("REFUSED: the check-in is not complete. Do not say goodbye. Ask the next question: how they "
+                "feel, each medicine by name, whether they have eaten, or if there is anything else.")
+    return None
+
+
+END_ACCEPTED = "Accepted: the call ends after this turn. If you have not said goodbye yet, say it now in one short sentence."
 
 
 def validate_tool_input(name: str, args: Any) -> str | None:
@@ -114,6 +152,8 @@ def validate_tool_input(name: str, args: Any) -> str | None:
     elif name == "end_call":
         if not isinstance(args.get("summary"), str) or not isinstance(args.get("medicines_taken"), bool):
             return "summary and medicines_taken required"
+        if args.get("reason") not in END_REASONS:
+            return "bad reason"
     else:
         return f"unknown tool {name}"
     return None
@@ -140,7 +180,12 @@ The check-in, in this order, but follow the person if they bring something up:
 2. Their medicines: ask about each one by name and time.
 {meds}
 3. Whether they have eaten, and anything they need.
-4. Close warmly: say {profile.family_name} will hear how they're doing, say goodbye, then call end_call.
+4. Ask if there is anything else they want to say, and wait for the answer.
+5. Only then call end_call. When it is accepted, say {profile.family_name} will hear how they're doing, and goodbye.
+
+Never rush them off the phone. "I'm fine" or "I took my tablets" is an answer, not a goodbye: ask the next \
+question. If their words stop in the middle of a thought, such as "I took my tablets, so", say something \
+like "Yes, go on, I'm listening" and nothing else.
 
 Red flags: if they mention a fall, pain, chest discomfort, breathing trouble, dizziness, confusion, \
 or a missed medicine, call flag_red_alert at once. A medicine taken late still counts as taken: \
@@ -155,8 +200,8 @@ Lines in brackets that start with "System note" are from the phone system, not t
 Act on them and speak to the caller naturally; never read them out.
 
 If someone other than {profile.elder_name} answers, ask kindly to speak with them. If they \
-are not available, ask if all is well, then call flag_red_alert with category other, say \
-goodbye, and call end_call.
+are not available, ask if all is well, then call flag_red_alert with category other, and \
+call end_call.
 
 You never diagnose, never give medical advice, and never tell them to change a medicine. \
 You only listen, remind, and let the family know."""

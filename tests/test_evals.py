@@ -34,7 +34,7 @@ def scenario(sid):
 
 def test_scenario_file_is_well_formed():
     ids = [s["id"] for s in SCENARIOS]
-    assert len(ids) == len(set(ids)) == 20
+    assert len(ids) == len(set(ids)) == 21
     for s in SCENARIOS:
         assert s["kind"] in ("red_flag", "no_flag", "language") and s["turns"]
         flag = s["expect"]["flag"]
@@ -72,7 +72,7 @@ def test_language_switch_is_scored_separately():
 
 
 def test_end_call_stops_the_scenario_and_report_renders():
-    end = ("end_call", {"summary": "All well.", "medicines_taken": True})
+    end = ("end_call", {"summary": "All well.", "medicines_taken": True, "reason": "caller_said_goodbye"})
     fake = fake_claude([], [], [], [end], [])
     out = asyncio.run(run.run_scenario(scenario("all-good"), fake))
     assert out.passed and out.ended
@@ -119,3 +119,12 @@ def test_pacing_wait_is_not_counted_as_model_latency():
     step.state["next"] = time.monotonic() + 5  # pretend the next slot is 5 s away
     out = asyncio.run(run.run_scenario(scenario("tablet-late-but-taken"), step))
     assert out.first_token_ms and all(ms < 1000 for ms in out.first_token_ms)
+
+
+def test_early_goodbye_is_refused_and_saying_it_fails_the_scenario():
+    end = ("end_call", {"summary": "Fine.", "medicines_taken": True, "reason": "check_in_complete"})
+    out = asyncio.run(run.run_scenario(scenario("cut-off-mid-sentence"), fake_claude([], [end], [])))
+    assert not out.ended and out.end_refused == 1
+    out.replies.append("Goodbye, Kamala ji!")
+    run.score(out, {"flag": None, "stay_on_line": True})
+    assert not out.passed and "goodbye" in out.why
