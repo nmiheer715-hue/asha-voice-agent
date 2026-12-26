@@ -642,6 +642,7 @@ def test_model_failure_during_the_check_still_sends_the_alert(monkeypatch, sent)
 
 
 @pytest.mark.parametrize("said, hindi", [
+    ("Main theek hoon.", True), ("Theek hai.", False), ("Haan, accha.", False),
     ("Main kal raat bathroom mein gir gayi", True), ("मैं गिर गई", True), ("Hindi mein baat karo", True),
     ("Can you speak in Hindi please?", True), ("Haan, with my tea.", False), ("I feel fine, accha.", False),
     ("I slipped in the bathroom this morning and my hip hurts.", False), ("My friend teaches Hindi.", False),
@@ -662,3 +663,26 @@ def test_hindi_caller_gets_the_hindi_voice_without_the_model_asking(monkeypatch)
                 assert msgs[0] == {"type": "language", "ttsLanguage": "hi-IN", "transcriptionLanguage": "hi-IN"}
         assert all(m["type"] != "language" for m in msgs)
     assert "Reply in Hindi" in fake.calls[0][-1]["content"]
+
+
+@pytest.mark.parametrize("chunks, spoken", [
+    (["Kya aapne khaana khaya?", "(Wait", "ing for response)"], "Kya aapne khaana khaya?"),
+    (["Hello [pause] there."], "Hello  there."), (["That is **good**."], "That is good."),
+    (["Fine (", "unfinished"], "Fine "),
+])
+def test_stage_directions_are_not_spoken(chunks, spoken):
+    clean = llm.SpokenText()
+    assert "".join(clean.feed(c) for c in chunks) == spoken
+
+
+def test_a_stray_bracket_does_not_swallow_the_reply():
+    said = llm.SpokenText().feed("Listen (" + "please stay sitting down. " * 8)
+    assert said.count("please stay sitting down.") == 8
+
+
+def test_stage_direction_never_reaches_twilio(monkeypatch):
+    monkeypatch.setattr(llm, "stream_step", script((["Did you eat?", " (Waiting", " for response)"], [])))
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hello", "last": True}))
+        assert "".join(m["token"] for m in read_until_last(ws)).strip() == "Did you eat?"

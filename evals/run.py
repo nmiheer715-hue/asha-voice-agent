@@ -97,7 +97,7 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                 messages.append({"role": "user", "content": said})
             started, spoken, first = time.perf_counter(), [], None
             waited_before = pacing.get("waited", 0.0)
-            flags_before = len(out.flags)
+            flags_before, clean = len(out.flags), llm.SpokenText()
             for _ in range(MAX_STEPS):
                 done = None
                 async for item in stream_step(system, messages):
@@ -107,7 +107,7 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                         if first is None:
                             waited = pacing.get("waited", 0.0) - waited_before
                             first = (time.perf_counter() - started - waited) * 1000
-                        spoken.append(item)
+                        spoken.append(clean.feed(item))
                 if done is None:
                     raise RuntimeError("no final message")
                 messages.append({"role": "assistant", "content": done.content})

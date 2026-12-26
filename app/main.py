@@ -464,6 +464,7 @@ class CallSession:
     async def reply(self) -> None:
         started = time.perf_counter()
         spoken: list[str] = []
+        clean = llm.SpokenText()
         self.end_requested = False
 
         async def filler() -> None:
@@ -482,6 +483,9 @@ class CallSession:
                             async for item in llm.stream_step(self.system, self.messages):
                                 if isinstance(item, llm.StepDone):
                                     done = item
+                                    continue
+                                item = clean.feed(item)
+                                if not item:
                                     continue
                                 if not spoken:
                                     filler_task.cancel()

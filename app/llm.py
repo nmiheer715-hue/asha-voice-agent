@@ -118,6 +118,7 @@ HINDI_WORDS = {"hai", "hain", "hoon", "nahi", "nahin", "mujhe", "mera", "meri", 
                "kal", "aaj", "raat", "subah", "gir", "gaya", "gayi", "thi", "kya", "theek", "thik", "accha",
                "achha", "dawai", "dawa", "goli", "bhool", "dard", "bahut", "baat", "karo", "kijiye", "haan",
                "abhi", "khana", "khaya", "liya", "lee", "ko", "ki", "ka", "se", "bhi", "aur", "toh", "ho", "raha", "rahi"}
+HINDI_FILLERS = {"haan", "accha", "achha", "theek", "thik", "hai", "ho"}  # also said in English calls
 HINDI_NOTE = "[System note: the caller is speaking Hindi, so your voice is now Hindi. Reply in Hindi.]"
 
 
@@ -127,9 +128,39 @@ def speaks_hindi(text: str) -> bool:
         return True
     words = re.findall(r"[a-z]+", text.lower())
     hindi = [w for w in words if w in HINDI_WORDS]
-    # A stray "haan" or "accha" in an English sentence is not a language change.
-    return len(set(hindi)) >= 3 and len(hindi) * 3 >= len(words) or bool(
+    # A stray "haan" or "theek hai" in an English call is not a language change; "main theek hoon" is.
+    kinds = set(hindi)
+    if len(kinds) >= 3 and len(hindi) * 3 >= len(words):
+        return True
+    if len(kinds) >= 2 and len(hindi) * 3 >= len(words) * 2 and kinds - HINDI_FILLERS:
+        return True
+    return bool(
         re.search(r"\bhindi (?:me|mein|main|please)\b|\b(?:speak|talk|switch|say it)\b.{0,12}\bhindi\b", text, re.I))
+
+
+class SpokenText:
+    """Drops stage directions like "(Waiting for response)" from streamed text, so they are never spoken."""
+
+    PAIRS = {"(": ")", "[": "]"}
+    LIMIT = 120  # an aside this long is probably a stray bracket: say it rather than lose words
+
+    def __init__(self) -> None:
+        self.held = ""  # an open bracket and what followed it
+
+    def feed(self, chunk: str) -> str:
+        out = ""
+        for ch in chunk.replace("*", ""):
+            if self.held:
+                self.held += ch
+                if ch == self.PAIRS[self.held[0]]:
+                    self.held = ""
+                elif len(self.held) > self.LIMIT:
+                    out, self.held = out + self.held[1:], ""
+            elif ch in self.PAIRS:
+                self.held = ch
+            else:
+                out += ch
+        return out
 
 
 def trails_off(text: str) -> bool:
@@ -195,6 +226,9 @@ Everything you write is spoken aloud by a text-to-speech voice:
 - If they speak Hindi (or Hinglish) or ask for Hindi, call switch_language with hi-IN and continue in Hindi. \
 Do this even in the middle of a red flag: call switch_language alongside flag_red_alert and reply in Hindi, \
 because a frightened person must understand you. Switch back to English the same way if they ask.
+- You are a woman: in Hindi always use feminine forms for yourself, such as "समझ गई", "मैं बता रही हूँ", \
+"मैं पूछना चाहती हूँ", never "समझ गया" or "रहा हूँ".
+- Never write stage directions or notes such as "(waiting for response)".
 
 The check-in, in this order, but follow the person if they bring something up:
 1. How they are feeling today, and how they slept.
