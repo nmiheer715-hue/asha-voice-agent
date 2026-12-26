@@ -17,6 +17,8 @@ Robustness: a filler line if Claude is slow, a retry line if a turn fails, and
 """
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -116,7 +118,23 @@ async def health() -> dict:
     return {"ok": True}
 
 
-def _relay_twiml(greeting: str) -> str:
+def _relay_token(call_sid: str) -> str:
+    """A per-call pass for /ws, which Twilio repeats in its setup message.
+
+    The socket is public and can text or phone people, so only calls whose signed
+    /voice webhook we answered may use it. Empty when no auth token is set (tests).
+    """
+    key = os.getenv("TWILIO_AUTH_TOKEN", "")
+    return hmac.new(key.encode(), f"relay:{call_sid}".encode(), hashlib.sha256).hexdigest() if key else ""
+
+
+def _relay_allowed(setup: dict) -> bool:
+    expected = _relay_token(str(setup.get("callSid", "")))
+    given = str((setup.get("customParameters") or {}).get("token", ""))
+    return not expected or hmac.compare_digest(given.encode(), expected.encode())
+
+
+def _relay_twiml(greeting: str, call_sid: str) -> str:
     ws_url = PUBLIC_URL.replace("https://", "wss://", 1) + "/ws"
     languages = "".join(f"<Language code={quoteattr(code)} />" for code in llm.LANGUAGES)
     return (
@@ -124,6 +142,7 @@ def _relay_twiml(greeting: str) -> str:
         f"<ConversationRelay url={quoteattr(ws_url)} language={quoteattr(LANGUAGE)} "
         f"welcomeGreeting={quoteattr(greeting)} interruptible=\"any\">"
         f"{languages}<Parameter name=\"greeting\" value={quoteattr(greeting)} />"
+        f"<Parameter name=\"token\" value={quoteattr(_relay_token(call_sid))} />"
         "</ConversationRelay></Connect>"
     )
 
@@ -150,7 +169,7 @@ async def voice(request: Request) -> Response:
     """Webhook for inbound helpline calls and for outbound check-ins we place."""
     form = await _check_twilio_signature(request)
     inbound = form.get("Direction", "inbound") == "inbound"
-    return _xml(_relay_twiml(WELCOME_INBOUND if inbound else WELCOME))
+    return _xml(_relay_twiml(WELCOME_INBOUND if inbound else WELCOME, form.get("CallSid", "")))
 
 
 @app.post("/relay-done")
@@ -589,12 +608,17 @@ async def relay(ws: WebSocket) -> None:
     await ws.accept()
     session = CallSession(ws)
     try:
+        # Nothing runs until the first message proves this is a call we answered.
+        first = json.loads(await asyncio.wait_for(ws.receive_text(), timeout=10))
+        if first.get("type") != "setup" or not _relay_allowed(first):
+            log.warning("refused a relay connection without a valid call token")
+            await ws.close(code=1008)
+            return
+        session.setup(first)
         while True:
             msg = json.loads(await ws.receive_text())
             kind = msg.get("type")
-            if kind == "setup":
-                session.setup(msg)
-            elif kind == "prompt":
+            if kind == "prompt":
                 if not msg.get("last", True) or session.handing_off:
                     continue  # partial transcript, or the call is moving to the family
                 log.info("caller: %s", msg.get("voicePrompt"))
@@ -612,6 +636,9 @@ async def relay(ws: WebSocket) -> None:
                 log.warning("relay error: %s", msg.get("description"))
     except WebSocketDisconnect:
         log.info("call ended")
+    except asyncio.TimeoutError:
+        log.warning("relay connection sent no setup message")
+        await ws.close(code=1008)
     finally:
         await session.cancel_tasks()
         if session.end_task and not session.end_task.done():

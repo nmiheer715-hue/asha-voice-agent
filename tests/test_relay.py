@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from app import alerts, judge, llm, main, profiles, telephony
 
@@ -134,6 +135,7 @@ def test_invalid_tool_input_is_reported_not_run(monkeypatch):
     )
     monkeypatch.setattr(llm, "stream_step", fake)
     with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "hm", "last": True}))
         read_until_last(ws)
     assert fake.calls[1][-1]["content"][0]["is_error"] is True
@@ -147,6 +149,7 @@ def test_switch_language_sends_language_message(monkeypatch):
     )
     monkeypatch.setattr(llm, "stream_step", fake)
     with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hindi mein baat karo", "last": True}))
         msgs = read_until_last(ws)
     assert msgs[0] == {"type": "language", "ttsLanguage": "hi-IN", "transcriptionLanguage": "hi-IN"}
@@ -160,6 +163,7 @@ def test_end_call_sends_end_after_goodbye(monkeypatch, sent):
     )
     monkeypatch.setattr(llm, "stream_step", fake)
     with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "That's all, bye", "last": True}))
         read_until_last(ws)
         end = json.loads(ws.receive_text())
@@ -184,6 +188,7 @@ def test_interrupt_cancels_reply(monkeypatch):
 
     monkeypatch.setattr(llm, "stream_step", fake)
     with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hello", "last": True}))
         assert json.loads(ws.receive_text())["token"] == "blah "
         ws.send_text(json.dumps({"type": "interrupt", "utteranceUntilInterrupt": "blah"}))
@@ -403,6 +408,7 @@ def test_slow_claude_gets_a_filler(monkeypatch):
 
     monkeypatch.setattr(llm, "stream_step", slow)
     with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hello", "last": True}))
         tokens = [m["token"] for m in read_until_last(ws)]
     assert tokens[0] == "One moment. " and "Fine, thank you." in tokens
@@ -418,6 +424,7 @@ def test_failing_claude_retries_then_hangs_up_and_texts_family(monkeypatch, sent
 
     monkeypatch.setattr(llm, "stream_step", stuck)
     with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hello", "last": True}))
         assert read_until_last(ws)[-1]["token"] == main.LINES["en-IN"]["retry"]
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hello?", "last": True}))
@@ -460,3 +467,47 @@ def test_saved_retry_runs_after_restart(monkeypatch, sent, with_family):
     with TestClient(main.app):  # startup reloads saved retries
         wait_for(lambda: sent["calls"])
     assert sent["calls"][0][0] == ELDER and alerts.pending_retries() == []
+
+
+@pytest.mark.parametrize("params", [{}, {"token": "guess"}])
+def test_socket_refuses_callers_without_the_call_token(monkeypatch, sent, params):
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "secret")
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA66", "from": "+1", "to": ELDER,
+                                 "customParameters": params}))
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_text()
+    assert closed.value.code == 1008
+    assert "CA66" not in main.SESSIONS and not sent["sms"] and not sent["calls"]
+
+
+def test_socket_refuses_a_prompt_before_setup(monkeypatch):
+    fake = script((["hello"], []))
+    monkeypatch.setattr(llm, "stream_step", fake)
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "I fell", "last": True}))
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_text()
+    assert not fake.calls
+
+
+def test_socket_accepts_the_token_from_the_voice_webhook(monkeypatch):
+    from xml.etree import ElementTree
+
+    from twilio.request_validator import RequestValidator
+
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "secret")
+    fake = script((["Glad to hear it."], []))
+    monkeypatch.setattr(llm, "stream_step", fake)
+    client = TestClient(main.app)
+    form = {"CallSid": "CA77", "Direction": "inbound"}
+    signature = RequestValidator("secret").compute_signature("https://x.test/voice", form)
+    assert client.post("/voice", data=form).status_code == 403
+    r = client.post("/voice", data=form, headers={"X-Twilio-Signature": signature})
+    params = {p.get("name"): p.get("value") for p in ElementTree.fromstring(r.text).iter("Parameter")}
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA77", "from": "+1", "to": ELDER,
+                                 "customParameters": params}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "I am fine", "last": True}))
+        assert json.loads(ws.receive_text())["type"] == "text"
+    assert fake.calls
