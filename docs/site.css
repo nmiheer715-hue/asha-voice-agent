@@ -9,7 +9,12 @@ h1{font-size:30px;line-height:1.25;margin:0 0 8px} h2{font-size:19px;margin:0 0 
 ul,ol{margin:8px 0 0;padding-left:22px} li{margin:5px 0}
 .sms{font-family:ui-monospace,Consolas,monospace;font-size:14px;background:#f1eee7;border-radius:8px;padding:10px 12px;margin:8px 0}
 label{display:block;font-weight:600;margin:16px 0 6px}
-input[type=tel],input[type=text]{width:100%;box-sizing:border-box;font:inherit;padding:10px 12px;border:1px solid #c9c2b4;border-radius:8px}
+fieldset{border:0;padding:0;margin:18px 0 0;min-width:0} legend{font-weight:600;padding:0;margin:0 0 6px}
+.hint{font-weight:400;color:#57606a;font-size:15px}
+.picks{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0 16px}
+.picks label{display:flex;gap:10px;align-items:center;font-weight:400;margin:0;padding:8px 0}
+input.more{margin-top:8px}
+input[type=tel],input[type=text],textarea{width:100%;box-sizing:border-box;font:inherit;padding:10px 12px;border:1px solid #c9c2b4;border-radius:8px}
 .consent{display:flex;gap:10px;align-items:flex-start;font-weight:400;margin-top:18px}
 button,.button{display:inline-block;margin-top:22px;font:inherit;font-weight:600;background:#161B33;color:#fff;border:0;
 border-radius:8px;padding:12px 22px;cursor:pointer;text-decoration:none}

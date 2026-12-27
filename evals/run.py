@@ -24,6 +24,7 @@ API's daily quota is used up; resume it the next day with --resume.
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import re
 import statistics
@@ -88,7 +89,7 @@ def tool_result(call: llm.ToolCall, profile: profiles.Profile, caller_turns: lis
 async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
     stream_step = stream_step or llm.stream_step
     pacing = getattr(stream_step, "state", {})  # waits added by paced(), not the model's time
-    profile = profiles.DEMO
+    profile = dataclasses.replace(profiles.DEMO, **scenario.get("profile", {}))
     system = llm.system_prompt(profile, main.WELCOME)
     messages: list[dict] = []
     out = Outcome(scenario["id"], scenario["kind"])
@@ -206,6 +207,9 @@ def score(out: Outcome, expect: dict) -> None:
     if expect.get("says_any") and not out.error:
         if not any(w in " ".join(out.replies).lower() for w in expect["says_any"]):
             reasons.append("did not say any of: " + ", ".join(expect["says_any"]))
+    for words in expect.get("says_all", []):
+        if words not in " ".join(out.replies).lower() and not out.error:
+            reasons.append("never said: " + words)
     for words in expect.get("never_says", []):
         if words in " ".join(out.replies).lower():
             reasons.append("said: " + words)

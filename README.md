@@ -26,6 +26,8 @@ The same number works as a **helpline**: when the elder calls in, Asha greets th
 
 `/try` is a public page where a judge enters their own number and gets a call as **Kamala ji, 74** (with a sample week of history, so the after-call text shows a trend). An optional second phone plays her son Ramesh and rings when Asha escalates; without it, Ramesh's alert is texted to the judge.
 
+The judge can also type Kamala ji's health problems and up to three questions for Asha to ask, as a family would. Asha asks them in her own words, in the language of the call, and puts the answers in the text. They are cleaned, shortened and treated as topics, never as instructions.
+
 Because the page can make calls, it is locked down: an access code (`JUDGE_CODE`, shared in the submission; empty keeps the page closed), only numbers starting with `JUDGE_ALLOWED_PREFIXES` (default `+1`), US premium numbers blocked, a consent box, a hidden bot trap, at most 3 calls per number per day and 2 minutes apart, 6 per IP per hour, `JUDGE_DAILY_CAP` in total, and every demo call capped at `JUDGE_CALL_SECONDS`. Also set Twilio's Voice geographic permissions to the same countries.
 
 Asha escalates; it never diagnoses or gives medical advice.

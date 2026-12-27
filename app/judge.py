@@ -89,13 +89,15 @@ def rate_problem(ip: str, phone: str, family_phone: str) -> str | None:
     return None
 
 
-def persona(phone: str, family_phone: str) -> profiles.Profile:
+def persona(phone: str, family_phone: str, health: str = "", questions: str = "") -> profiles.Profile:
     """Kamala ji, played by the judge. Ramesh's texts go to the second phone, else to the judge."""
     return dataclasses.replace(
         profiles.DEMO,
         elder_phone=phone,
         family_phone=family_phone or phone,
         family_call=bool(family_phone),
+        health=profiles.tidy(health, profiles.MAX_HEALTH),
+        questions=profiles.tidy_questions(questions),
         key="trial-" + hashlib.sha256(phone.encode()).hexdigest()[:12],
     )
 
@@ -121,8 +123,8 @@ def _client_ip(request: Request) -> str:
     return forwarded.split(",")[0].strip() or (request.client.host if request.client else "")
 
 
-async def start_trial(phone: str, family_phone: str, ip: str) -> str:
-    profile = persona(phone, family_phone)
+async def start_trial(phone: str, family_phone: str, ip: str, health: str = "", questions: str = "") -> str:
+    profile = persona(phone, family_phone, health, questions)
     seed_history(profile)
     call_sid = await asyncio.to_thread(
         telephony.place_call, phone, PUBLIC_URL + "/voice", time_limit=CALL_SECONDS
@@ -146,7 +148,7 @@ h1{font-size:28px;margin:0 0 4px} .sub{color:#57606a;margin:0 0 28px}
 .card{background:#fff;border:1px solid #e3ded3;border-radius:12px;padding:20px 22px;margin-bottom:20px}
 .card h2{font-size:17px;margin:0 0 8px} ul{margin:8px 0 0;padding-left:20px} li{margin:4px 0}
 label{display:block;font-weight:600;margin:16px 0 6px} .hint{font-weight:400;color:#57606a;font-size:15px}
-input[type=tel],input[type=text]{width:100%;box-sizing:border-box;font:inherit;padding:10px 12px;
+input[type=tel],input[type=text],textarea{width:100%;box-sizing:border-box;font:inherit;padding:10px 12px;
 border:1px solid #c9c2b4;border-radius:8px}
 .consent{display:flex;gap:10px;align-items:flex-start;font-weight:400;margin-top:18px}
 button{margin-top:22px;font:inherit;font-weight:600;background:#b4532a;color:#fff;border:0;border-radius:8px;
@@ -156,7 +158,8 @@ padding:12px 22px;cursor:pointer}
 """
 
 
-def _page(message: str = "", ok: bool = False, phone: str = "", family_phone: str = "") -> str:
+def _page(message: str = "", ok: bool = False, phone: str = "", family_phone: str = "",
+          health: str = "", questions: str = "") -> str:
     note = ""
     if message:
         note = f'<p class="msg {"ok" if ok else "err"}" role="status">{html.escape(message)}</p>'
@@ -182,6 +185,13 @@ Your son Ramesh lives abroad. Asha will call you for your daily check-in. Things
 <label for="family_phone">Second phone, to play Ramesh <span class="hint">(optional: it rings when Asha
 escalates; without it, Ramesh's alert is texted to your phone)</span></label>
 <input id="family_phone" name="family_phone" type="tel" value="{html.escape(family_phone)}">
+<label for="health">What health problems does Kamala ji have? <span class="hint">(optional: make something up,
+such as a bad knee)</span></label>
+<textarea id="health" name="health" rows="2" maxlength="{profiles.MAX_HEALTH}">{html.escape(health)}</textarea>
+<label for="questions">What would you like Asha to ask her? <span class="hint">(optional: one question per line,
+up to {profiles.MAX_QUESTIONS})</span></label>
+<textarea id="questions" name="questions" rows="3" maxlength="{profiles.MAX_QUESTIONS * (profiles.MAX_QUESTION + 2)}"
+placeholder="Did you do your knee exercises?">{html.escape(questions)}</textarea>
 {code_field}
 <input class="hp" name="website" tabindex="-1" autocomplete="off" aria-hidden="true">
 <label class="consent"><input type="checkbox" name="consent" value="yes" required><span>
@@ -209,9 +219,12 @@ async def try_call(
     code: str = Form(""),
     consent: str = Form(""),
     website: str = Form(""),
+    health: str = Form(""),
+    questions: str = Form(""),
 ) -> HTMLResponse:
     def fail(message: str, status: int = 400) -> HTMLResponse:
-        return HTMLResponse(_page(message, phone=phone, family_phone=family_phone), status_code=status)
+        return HTMLResponse(_page(message, phone=phone, family_phone=family_phone, health=health,
+                                  questions=questions), status_code=status)
 
     if not JUDGE_CODE:
         return fail("The demo is not open right now.", 503)
@@ -231,7 +244,7 @@ async def try_call(
     if problem:
         return fail(problem, 429)
     try:
-        await start_trial(phone, family_phone, _client_ip(request))
+        await start_trial(phone, family_phone, _client_ip(request), health, questions)
     except Exception:
         log.exception("demo call failed")
         return fail("Sorry, the call could not be placed. Please try again in a minute.", 502)

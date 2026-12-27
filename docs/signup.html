@@ -8,13 +8,32 @@
 <h1>Sign up for Asha check-in alerts</h1>
 <p class="sub">Asha calls your parent for a short daily check-in and texts you if something sounds wrong.</p>
 
-<form class="card" id="signup">
+<form class="card" id="signup" method="post">
 <label for="parent">Your parent's name</label>
 <input id="parent" name="parent" type="text" required>
 <label for="parent_phone">Your parent's phone number (Asha calls this number)</label>
 <input id="parent_phone" name="parent_phone" type="tel" placeholder="+91 98450 00000" required>
 <label for="phone">Your mobile number (Asha texts alerts here)</label>
 <input id="phone" name="phone" type="tel" placeholder="+1 415 555 0100" required>
+<fieldset><legend>What health problems does your parent have? <span class="hint">(optional: tick any that apply)</span></legend>
+<div class="picks">
+<label><input type="checkbox" name="health" value="blood_pressure">Blood pressure</label>
+<label><input type="checkbox" name="health" value="diabetes">Diabetes (sugar)</label>
+<label><input type="checkbox" name="health" value="heart">Heart problem</label>
+<label><input type="checkbox" name="health" value="falls">Falls or poor balance</label>
+<label><input type="checkbox" name="health" value="pain">Joint or back pain</label>
+<label><input type="checkbox" name="health" value="memory">Memory problems</label>
+<label><input type="checkbox" name="health" value="sleep">Trouble sleeping</label>
+<label><input type="checkbox" name="health" value="lonely">Feeling lonely or low</label>
+</div></fieldset>
+<label for="health_other">Anything else Asha should know? <span class="hint">(optional)</span></label>
+<textarea id="health_other" name="health_other" rows="2" maxlength="200" placeholder="She had knee surgery in October"></textarea>
+<fieldset><legend>What would you like Asha to ask? <span class="hint">(optional: up to 3 of your own questions)</span></legend>
+<p class="hint">Asha already asks about sleep, tablets, food and anything they need.</p>
+<input class="more" name="question" type="text" maxlength="120" aria-label="Your first question" placeholder="Did you do your knee exercises?">
+<input class="more" name="question" type="text" maxlength="120" aria-label="Your second question" placeholder="Did you go for your evening walk?">
+<input class="more" name="question" type="text" maxlength="120" aria-label="Your third question">
+</fieldset>
 <label class="consent"><input type="checkbox" name="consent" value="yes" required><span>
 I agree to receive automated text messages from Asha at the number above: an alert when Asha hears a red flag on a
 check-in call, and a short summary after each call. Usually 1-3 messages per call. Msg &amp; data rates may apply.
