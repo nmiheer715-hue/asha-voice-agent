@@ -75,7 +75,7 @@ def tool_result(call: llm.ToolCall, profile: profiles.Profile, caller_turns: lis
         refusal = llm.flag_refusal(call.input, caller_turns)
         if refusal:
             return refusal, True
-        text = f"Text message sent to {profile.family_name}."
+        text = llm.alert_status(call.input, profile, llm.can_wait(call.input, False))
         if call.input["severity"] == "high":
             text += f" Phoning {profile.family_name} now to join this call."
         return text, False
@@ -155,7 +155,8 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
             out.replies.append("".join(spoken))
             if str(turn) in scenario.get("cut", {}):
                 out.cut[turn] = scenario["cut"][str(turn)]
-            if len(out.flags) == flags_before and llm.promises_alert(out.replies[-1], profile):
+            if (len(out.flags) == flags_before and llm.promises_alert(out.replies[-1], profile)
+                    and not llm.just_asking(scenario["turns"][turn - 1])):
                 missed = await llm.check_promise(system, messages, said, stream_step)
                 if missed:
                     out.flags.append(dict(missed.input))

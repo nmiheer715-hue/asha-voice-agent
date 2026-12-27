@@ -96,6 +96,7 @@ def _now() -> str:
 
 PLAIN = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2010": "-", "\u2011": "-",
                        "\u2013": "-", "\u2014": "-", "\u2026": "...", "\u00a0": " ", "\u202f": " "})
+RESEND_SECONDS = 2.0
 OPT_OUT = " Reply STOP to opt out."
 
 
@@ -111,18 +112,30 @@ async def _text_family(profile: Profile, body: str) -> bool:
     return True
 
 
-async def red_flag(profile: Profile, call_sid: str, category: str, severity: str, summary: str,
-                   quote: str = "") -> str:
-    """Log a red flag and text the family, with the elder's own words. Returns a short status for the model."""
+def log_red_flag(profile: Profile, call_sid: str, category: str, severity: str, summary: str, quote: str = "") -> str:
+    """Log a red flag and return the text for the family, with the elder's own words."""
     record_event(call_sid, profile.log_key, "red_flag", summary, category, severity)
     repeats = sum(1 for kind, cat in _week(profile.log_key) if kind == "red_flag" and cat == category)
     again = f" {_ordinal(repeats)} time this week." if repeats > 1 else ""
     who = "" if profile.elder_name.split()[0].lower() in summary.lower() else f"{profile.elder_name} - "
-    body = (
+    return (
         f"Asha alert ({severity.upper()}): {who}{summary}{_said(profile, quote) or ' '}"
         f"[{_label(category)}, {_now()}].{again} Asha does not diagnose; please check on them."
     )
+
+
+async def send_alert(profile: Profile, body: str) -> bool:
+    """Text an alert, trying once more if it fails."""
     if await _text_family(profile, body):
+        return True
+    await asyncio.sleep(RESEND_SECONDS)
+    return await _text_family(profile, body)
+
+
+async def red_flag(profile: Profile, call_sid: str, category: str, severity: str, summary: str,
+                   quote: str = "") -> str:
+    """Log a red flag and text the family now. Returns a short status for the model."""
+    if await send_alert(profile, log_red_flag(profile, call_sid, category, severity, summary, quote)):
         return f"Text message sent to {profile.family_name}."
     return "Alert logged, but the text message to the family failed."
 
@@ -141,11 +154,29 @@ def record_summary(profile: Profile, call_sid: str, summary: str, medicines_take
     record_event(call_sid, profile.log_key, "call_summary", summary, category)
 
 
-async def text_summary(profile: Profile, summary: str, quote: str = "") -> None:
+def _concerns(held: list[dict], sentences: bool = False) -> str:
+    """The alerts that waited for this text, so none is lost if the model's summary leaves one out."""
+    parts = [h["summary"].strip().rstrip(".") if sentences or h["category"] == "other" else _label(h["category"])
+             for h in held]
+    return "Please check on them: " + "; ".join(dict.fromkeys(parts)) + "." if parts else ""
+
+
+async def text_held(profile: Profile, held: list[dict]) -> None:
+    """The call ended without a summary: send the alerts that were waiting for it."""
+    quote = next((h["quote"] for h in held if h.get("quote")), "")
+    await send_alert(profile, f"Asha's call with {profile.elder_name} ({_now()}). {_concerns(held, sentences=True)}"
+                              f"{_said(profile, quote) or ' '}{trend(profile.log_key)}")
+
+
+async def text_summary(profile: Profile, summary: str, quote: str = "", held: list[dict] | None = None) -> None:
     """Text the end-of-call summary to the family, with the weekly trend."""
     # On Hindi calls the model sometimes adds the medicine names in Hindi letters, in brackets.
     summary = re.sub(r"\s*\([^()]*[\u0900-\u097F][^()]*\)", "", summary)
-    await _text_family(
+    held = held or []
+    quote = next((h["quote"] for h in held if h.get("quote")), quote)
+    if held:
+        summary += " " + _concerns(held)
+    await send_alert(
         profile, f"Asha check-in with {profile.elder_name} ({_now()}): {summary}{_said(profile, quote) or ' '}"
         f"{trend(profile.log_key)}"
     )
@@ -155,7 +186,8 @@ async def not_reached(profile: Profile, attempts: int) -> None:
     """Every check-in attempt went unanswered: tell the family."""
     await _text_family(
         profile,
-        f"Asha could not reach {profile.elder_name} after {attempts} tries (last at {_now()}). "
+        f"Asha could not reach {profile.elder_name} "
+        + (f"after {attempts} tries (last at {_now()}). " if attempts > 1 else f"(called at {_now()}). ") +
         f"Please check on them. {trend(profile.log_key)}",
     )
 

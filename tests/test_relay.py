@@ -1015,6 +1015,97 @@ def test_warm_up_reads_to_the_end_and_never_raises(monkeypatch):
     asyncio.run(real_warm_up("the prompt"))
 
 
+def flag(category, severity, summary, quote=""):
+    return llm.ToolCall("t" + summary[:3], "flag_red_alert",
+                        {"category": category, "severity": severity, "summary": summary, "quote": quote})
+
+
+def talk(turns):
+    with TestClient(main.app) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_text(json.dumps({"type": "setup", "callSid": "CAh", "from": "+1", "to": ELDER}))
+            for said in turns:
+                ws.send_text(json.dumps({"type": "prompt", "voicePrompt": said, "last": True}))
+                read_until_last(ws)
+        time.sleep(0.1)
+
+
+def test_small_alerts_wait_for_one_text_even_if_they_hang_up(monkeypatch, sent, with_family):
+    monkeypatch.setattr(llm, "stream_step", script(
+        ([], [flag("missed_medicine", "medium", "Missed the morning tablet.", "I forgot it.")]), (["Oh, I see."], []),
+        ([], [flag("missed_medicine", "medium", "Missed the night tablet.")]), (["Oh."], [])))
+    talk(["I forgot it.", "No."])
+    [(to, body)] = sent["sms"]
+    assert to == FAMILY and "Missed the morning tablet; Missed the night tablet." in body
+    assert 'Kamala ji said: "I forgot it."' in body
+
+
+def test_first_unwell_alert_is_texted_at_once_and_urgent_ones_always(monkeypatch, sent, with_family):
+    monkeypatch.setattr(llm, "stream_step", script(
+        ([], [flag("other", "medium", "Feels unwell.")]), (["Oh dear."], []),
+        ([], [flag("other", "medium", "Has not eaten.")]), (["Oh."], []),
+        ([], [flag("fall", "high", "Fell today.")]), (["I'm here."], [])))
+    talk(["I feel unwell.", "I have not eaten.", "I fell."])
+    bodies = [b for _, b in sent["sms"]]
+    assert len(bodies) == 3 and "Feels unwell." in bodies[0] and "(HIGH)" in bodies[1]
+    assert "Has not eaten." in bodies[2] and "unwell" not in bodies[2]
+
+
+def test_an_alert_that_fails_to_send_is_not_lost(monkeypatch, sent, with_family):
+    tries = []
+
+    def flaky(to, body):
+        tries.append(body)
+        if len(tries) <= 2:
+            raise RuntimeError("Twilio is down")
+        return "SM1"
+
+    monkeypatch.setattr(alerts, "RESEND_SECONDS", 0)
+    monkeypatch.setattr(telephony, "send_sms", flaky)
+    monkeypatch.setattr(llm, "stream_step", script(([], [flag("dizziness", "medium", "Felt dizzy.")]), (["Oh."], [])))
+    talk(["I feel dizzy."])
+    assert len(tries) == 3 and "Felt dizzy." in tries[2]
+
+
+def test_summary_text_names_every_waiting_alert(sent, with_family):
+    held = [flag("missed_medicine", "medium", "Missed one.").input, flag("other", "medium", "Has not eaten.").input]
+    asyncio.run(alerts.text_summary(with_family, "Slept well.", "", held))
+    assert "Slept well. Please check on them: missed medicine; Has not eaten. Last 7 days" in sent["sms"][0][1]
+
+
+@pytest.mark.parametrize("said, refused", [("Isramish.", True), ("No.", False), ("I don't know what day it is.", False)])
+def test_a_garbled_word_is_not_confusion(said, refused):
+    alert = {"category": "confusion", "severity": "high", "summary": "Confused."}
+    assert bool(llm.flag_refusal(alert, [said])) is refused
+
+
+@pytest.mark.parametrize("said, asking", [
+    ("Who is the miss?", True), ("Who is Ramesh?", True), ("Who's this?", True), ("Why have you called me?", True),
+    ("Hello? Who is calling?", True), ("Ramesh kaun hai?", True), ("रमेश कौन है?", True),
+    ("Who is in my house?", False), ("Who is outside?", False), ("Who are these people in my room?", False),
+    ("Who is Ramesh? I fell down.", False), ("What day is it?", False), ("I don't know who you are.", False),
+])
+def test_asking_who_someone_is_is_not_an_alert(said, asking):
+    alert = {"category": "confusion", "severity": "high", "summary": "Confused."}
+    assert llm.just_asking(said) is asking
+    assert bool(llm.flag_refusal(alert, [said])) is asking
+    assert llm.flag_refusal({**alert, "category": "fall"}, [said]) is None
+
+
+def test_the_recogniser_is_told_the_names(monkeypatch, with_family):
+    assert 'hints="Ramesh,Kamala ji,Asha,Amlodipine,Metformin"' in main._relay_twiml("Hi", "CA1", with_family)
+    monkeypatch.setattr(main, "HINTS", False)
+    assert "hints=" not in main._relay_twiml("Hi", "CA1", with_family)
+
+
+def test_single_try_call_says_so(sent, with_family):
+    with TestClient(main.app) as client:
+        client.post(f"/checkin/status?to={quote(ELDER)}&retry=false&attempt=1",
+                    data={"CallSid": "CAz", "CallStatus": "no-answer"})
+    assert sent["calls"] == [] and "could not reach Kamala ji (called at" in sent["sms"][0][1]
+    assert "tries" not in sent["sms"][0][1]
+
+
 def test_talking_over_a_nudge_keeps_the_question_they_heard():
     session = main.CallSession(None)
     session.messages = [{"role": "assistant", "content": "Have you eaten properly today?"}]

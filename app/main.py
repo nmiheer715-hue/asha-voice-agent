@@ -69,6 +69,7 @@ VOICES = {
 }
 # "multi" hears Hindi and English alike. Listening for English only turned a Hindi caller's words into English ones.
 HEARING = os.getenv("TRANSCRIPTION_LANGUAGE", "multi")
+HINTS = os.getenv("STT_HINTS", "1") != "0"  # set to 0 if a provider ever rejects them
 STT = 'transcriptionProvider="Deepgram" speechModel="nova-3-general"'
 
 LINES = {
@@ -146,7 +147,16 @@ def _relay_allowed(setup: dict) -> bool:
     return not expected or hmac.compare_digest(given.encode(), expected.encode())
 
 
-def _relay_twiml(greeting: str, call_sid: str) -> str:
+def _hints(profile: "profiles.Profile") -> str:
+    """Names the speech recogniser should expect: it heard "Who is Ramesh?" as "Who is the miss?"."""
+    if not HINTS:
+        return ""
+    names = [profile.family_name, profile.elder_name, "Asha", *(m.name for m in profile.medicines)]
+    return ",".join(dict.fromkeys(n.replace(",", " ") for n in names if n))
+
+
+def _relay_twiml(greeting: str, call_sid: str, profile: "profiles.Profile" = profiles.DEMO) -> str:
+    hints = _hints(profile)
     ws_url = PUBLIC_URL.replace("https://", "wss://", 1) + "/ws"
     voices = {**VOICES, "multi": VOICES[LANGUAGE]} if HEARING == "multi" else VOICES
     languages = "".join(f'<Language code={quoteattr(code)} ttsProvider="ElevenLabs" voice={quoteattr(voice)} {STT} />'
@@ -155,7 +165,7 @@ def _relay_twiml(greeting: str, call_sid: str) -> str:
         f"<Connect action={quoteattr(PUBLIC_URL + '/relay-done')}>"
         f"<ConversationRelay url={quoteattr(ws_url)} ttsLanguage={quoteattr(LANGUAGE)} "
         f"transcriptionLanguage={quoteattr(HEARING)} ttsProvider=\"ElevenLabs\" voice={quoteattr(VOICES[LANGUAGE])} "
-        f"{STT} "
+        f"{STT} " + (f"hints={quoteattr(hints)} " if hints else "") +
         f"welcomeGreeting={quoteattr(greeting)} interruptible=\"any\">"
         f"{languages}<Parameter name=\"greeting\" value={quoteattr(greeting)} />"
         f"<Parameter name=\"token\" value={quoteattr(_relay_token(call_sid))} />"
@@ -185,7 +195,9 @@ async def voice(request: Request) -> Response:
     """Webhook for inbound helpline calls and for outbound check-ins we place."""
     form = await _check_twilio_signature(request)
     inbound = form.get("Direction", "inbound") == "inbound"
-    return _xml(_relay_twiml(WELCOME_INBOUND if inbound else WELCOME, form.get("CallSid", "")))
+    call_sid = form.get("CallSid", "")
+    profile = judge.TRIALS.get(call_sid) or profiles.find(form.get("From", ""), form.get("To", ""))
+    return _xml(_relay_twiml(WELCOME_INBOUND if inbound else WELCOME, call_sid, profile))
 
 
 @app.post("/relay-done")
@@ -212,8 +224,8 @@ def _require_admin(token: str) -> None:
         raise HTTPException(status_code=401, detail="bad admin token")
 
 
-async def start_checkin(to: str, attempt: int = 1) -> str:
-    query = f"?to={quote(to)}&attempt={attempt}"
+async def start_checkin(to: str, attempt: int = 1, retry: bool = True) -> str:
+    query = f"?to={quote(to)}" + ("" if retry else "&retry=false") + f"&attempt={attempt}"
     return await asyncio.to_thread(
         telephony.place_call,
         to,
@@ -228,23 +240,23 @@ async def start_checkin(to: str, attempt: int = 1) -> str:
 
 
 @app.post("/call")
-async def call(to: str, x_admin_token: str = Header(default="")) -> dict:
-    """Place an outbound check-in call. Protected by ADMIN_TOKEN."""
+async def call(to: str, retry: bool = True, x_admin_token: str = Header(default="")) -> dict:
+    """Place an outbound check-in call (retry=false: one try only). Protected by ADMIN_TOKEN."""
     _require_admin(x_admin_token)
-    return {"callSid": await start_checkin(to)}
+    return {"callSid": await start_checkin(to, retry=retry)}
 
 
 _missed_sids: set[str] = set()
 
 
-async def checkin_missed(to: str, call_sid: str, attempt: int, why: str) -> None:
+async def checkin_missed(to: str, call_sid: str, attempt: int, why: str, retry: bool = True) -> None:
     if call_sid in _missed_sids:
         return
     _missed_sids.add(call_sid)
     profile = profiles.find(to)
     alerts.record_event(call_sid, profile.log_key, "no_answer", f"Check-in attempt {attempt}: {why}.")
     log.info("check-in %s to %s missed (%s), attempt %d", call_sid, to, why, attempt)
-    if attempt < CHECKIN_ATTEMPTS:
+    if retry and attempt < CHECKIN_ATTEMPTS:
         due = datetime.now(timezone.utc) + timedelta(seconds=RETRY_SECONDS)
         retry_id = alerts.add_retry(to, attempt + 1, due)
         _spawn(_retry_later(retry_id, to, attempt + 1, due))
@@ -262,16 +274,16 @@ async def _retry_later(retry_id: int, to: str, attempt: int, due: datetime) -> N
 
 
 @app.post("/checkin/status")
-async def checkin_status(request: Request, to: str, attempt: int = 1) -> Response:
+async def checkin_status(request: Request, to: str, attempt: int = 1, retry: bool = True) -> Response:
     form = await _check_twilio_signature(request)
     status = form.get("CallStatus", "")
     if status in UNANSWERED:
-        await checkin_missed(to, form.get("CallSid", ""), attempt, status.replace("-", " "))
+        await checkin_missed(to, form.get("CallSid", ""), attempt, status.replace("-", " "), retry)
     return Response(status_code=204)
 
 
 @app.post("/checkin/amd")
-async def checkin_amd(request: Request, to: str, attempt: int = 1) -> Response:
+async def checkin_amd(request: Request, to: str, attempt: int = 1, retry: bool = True) -> Response:
     form = await _check_twilio_signature(request)
     answered_by = form.get("AnsweredBy", "")
     if answered_by.startswith("machine") or answered_by == "fax":
@@ -280,7 +292,7 @@ async def checkin_amd(request: Request, to: str, attempt: int = 1) -> Response:
         message = (f"Namaste {profile.elder_name}, this is Asha, calling for {profile.family_name}. "
                    "I'll call again soon. Take care.")
         await asyncio.to_thread(telephony.update_call, call_sid, twiml(say(message) + "<Hangup/>"))
-        await checkin_missed(to, call_sid, attempt, "voicemail")
+        await checkin_missed(to, call_sid, attempt, "voicemail", retry)
     return Response(status_code=204)
 
 
@@ -376,6 +388,8 @@ class CallSession:
         self.caller_turns: list[str] = []  # what the caller said, without system notes
         self.flagged_turn = 0  # the caller turn in which the last alert was sent
         self.summary: tuple[str, bool, str] | None = None  # sent once, when the call really ends
+        self.held: list[dict] = []  # alerts waiting for the text after the call
+        self.texted = False  # a non-urgent alert already went out during this call
         self.handing_off = False  # once set, the call is moving to the family conference
         self.silence_task: asyncio.Task | None = None
         self.english_turns = 0  # English sentences in a row on a Hindi call
@@ -457,10 +471,16 @@ class CallSession:
             if refusal:
                 return refusal, True
             self.flagged_turn = len(self.caller_turns)
-            status = await alerts.red_flag(
-                self.profile, self.call_sid, args["category"], args["severity"], args["summary"],
-                llm.checked_quote(args.get("quote"), self.caller_turns),
-            )
+            alert = {**args, "quote": llm.checked_quote(args.get("quote"), self.caller_turns)}
+            body = alerts.log_red_flag(self.profile, self.call_sid, args["category"], args["severity"],
+                                       args["summary"], alert["quote"])
+            held = llm.can_wait(args, self.texted)
+            if held:
+                self.held.append(alert)
+            else:
+                self.texted = self.texted or args["severity"] != "high"
+                _spawn(self.send_alert(alert, body))  # in the background: the caller is waiting for a reply
+            status = llm.alert_status(args, self.profile, held)
             if args["severity"] == "high":
                 status += " " + await self.call_family(args["summary"])
             return status, False
@@ -476,6 +496,19 @@ class CallSession:
             self.end_requested, self.end_reason = True, args["reason"]
             return llm.END_ACCEPTED, False
         return "unknown tool", True
+
+    async def send_alert(self, alert: dict, body: str) -> None:
+        if await alerts.send_alert(self.profile, body):
+            return
+        log.error("alert text failed twice; it goes in the text after the call")
+        self.held.append(alert)
+        if SESSIONS.get(self.call_sid) is not self:  # the call is over already
+            self.flush_held()
+
+    def flush_held(self) -> None:
+        held, self.held = self.held, []
+        if held:
+            _spawn(alerts.text_held(self.profile, held))
 
     async def run_tools_and_commit(self, done: "llm.StepDone") -> None:
         results = []
@@ -567,6 +600,8 @@ class CallSession:
         """If Asha said the family is being told but no alert went out this turn, check and send it."""
         if self.flagged_turn == len(self.caller_turns) or not llm.promises_alert(spoken, self.profile):
             return
+        if self.caller_turns and llm.just_asking(self.caller_turns[-1]):
+            return  # "I'm calling for Ramesh" in the answer is an introduction, not a promise
         messages = list(self.messages)
         if not messages or messages[-1]["role"] != "assistant":  # interrupted: not in the history yet
             messages.append({"role": "assistant", "content": spoken})
@@ -702,10 +737,12 @@ class CallSession:
             return
         (text, taken, quote), self.summary = self.summary, None
         alerts.record_summary(self.profile, self.call_sid, text, taken)
-        _spawn(alerts.text_summary(self.profile, text, quote))
+        _spawn(alerts.text_summary(self.profile, text, quote, self.held))
+        self.held = []
 
     def close(self) -> None:
         self.deliver_summary()  # they hung up during the goodbye
+        self.flush_held()  # they hung up before the end: no summary, but the alerts still go out
         if SESSIONS.get(self.call_sid) is self:
             del SESSIONS[self.call_sid]
 

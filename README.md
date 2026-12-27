@@ -8,7 +8,7 @@ Status: week 4. The check-in flow, red-flag alerts, the Hindi/English switch, th
 
 1. Greets the person (with a consent line), asks how they feel and slept.
 2. Asks about each medicine by name and time, then food and needs.
-3. **Red flag** (fall, pain, dizziness, confusion, breathing trouble, missed medicine): Claude calls the `flag_red_alert` tool, which texts the family and logs it ("2nd time this week" when it repeats). Asha stays calm and keeps the person talking.
+3. **Red flag** (fall, pain, dizziness, confusion, breathing trouble, missed medicine): Claude calls the `flag_red_alert` tool, which logs it and texts the family ("2nd time this week" when it repeats). Urgent flags and the first sign of feeling unwell are texted at once; missed tablets and smaller worries go together in one text after the call. Asha stays calm and keeps the person talking.
 4. **Family on the line**: for a high-severity flag (fall, chest pain, breathing trouble, confusion), Asha also phones the son or daughter. When they pick up, they hear a one-sentence brief, Asha tells the elder "Ramesh is on the line now", and both are joined in a live call. If the family doesn't answer, or voicemail picks up (a message is left), Asha tells the elder gently and suggests 112 or a neighbour.
 5. **Language**: if the person speaks or asks for Hindi, Claude calls `switch_language` and Twilio switches speech recognition and voice mid-call.
 6. Says goodbye, then `end_call` hangs up and texts the family a summary with the weekly trend, e.g. "Last 7 days: 5 check-ins, medicines missed twice, dizziness mentioned twice."

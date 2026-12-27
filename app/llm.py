@@ -263,12 +263,56 @@ def checked_quote(quote: Any, caller_turns: list[str]) -> str:
     return quote
 
 
+def can_wait(alert: dict, already_texted: bool) -> bool:
+    """True if an alert can go in the text after the call: the family got five texts for one 90-second call.
+
+    Urgent alerts always go at once, and so does the first sign of feeling unwell.
+    """
+    return alert["severity"] != "high" and (
+        alert["severity"] == "low" or alert["category"] == "missed_medicine" or already_texted)
+
+
+def alert_status(alert: dict, profile: Profile, held: bool) -> str:
+    """What the model is told after an alert, with a nudge to be kind: it went straight to the next question."""
+    done = (f"Noted: {profile.family_name} will read this in the text after the call." if held
+            else f"Text message sent to {profile.family_name}.")
+    if alert["severity"] == "high":
+        return done
+    return done + " Now first say one short, kind sentence about what they just told you, then ask your next question."
+
+
+_JUST_ASKING = re.compile(
+    r"^\W*(?:(?:hello|but|and|so|oh|sorry|ok|okay)\W+)*(?:"
+    r"who(?:'s|\u2019s| is| are)\s+(?!(?:here|there|outside|inside|crying|shouting|knocking|people|coming)\b)"
+    r"(?:(?:the|this|that)\s+)?\w+(?:\s+(?:speaking|calling))?"
+    r"|why (?:have|did|are|do) you (?:call|calling|called|phone|phoned|phoning|ring|ringing)(?:\s+me)?"
+    r"|(?:aap|tum|yeh|ye|\w+) kaun (?:hai|hain|ho)"
+    r"|\S+ कौन (?:है|हैं|हो)|कौन (?:है|हैं|बोल रह\S+(?: है| हैं)?)"
+    r")\W*$", re.I)
+
+
+def just_asking(said: str) -> bool:
+    """A short "Who is Ramesh?" or "Why have you called me?": something to answer, never an alert by itself.
+
+    Whoever picked up may simply not know. "Who is in my house?" does not count.
+    """
+    return bool(_JUST_ASKING.match(said))
+
+
 def flag_refusal(alert: dict, caller_turns: list[str]) -> str | None:
     """Why an alert looks like a mistake, or None. The model can always send it again, so no real alert is blocked."""
     if alert["category"] == "other" and alert["severity"] == "low":
         return ("NOT SENT: this does not look like a problem. If they are well, there is nothing to flag: carry on. "
                 "If something is wrong, send it again with severity medium or high.")
     said = caller_turns[-1] if caller_turns else ""
+    words = set(_words(said))
+    if alert["category"] in ("confusion", "other") and just_asking(said):
+        return ("NOT SENT: they only asked who somebody is or why you called. Answer that kindly, and ask if you are "
+                "speaking with the right person. Do not say anyone is being told or phoned.")
+    if alert["category"] == "confusion" and len(words) < 3 and words - BARE_ANSWERS:
+        return ("NOT SENT: a word or two that makes no sense is usually a bad line, or a name the phone misheard. Say you "
+                "didn't catch that and let them say it again. Only if they clearly do not know the day, who you are, or "
+                "whether they took their medicines, send it again later.")
     if (alert["category"] == "confusion" and alert["severity"] != "high"
             and re.search(r"\btwice\b|\btwo times\b|\balready (?:asked|told|said)\b|दो बार|do baar", said, re.I)):
         return ("NOT SENT: they are saying you repeated yourself. That is not confusion: say sorry and ask something "
@@ -340,6 +384,8 @@ ENGLISH_LINES = {
     "Their words made no sense (a bad line)": "Sorry, I didn't catch that. Could you say it once more?",
     "They stopped mid-sentence": "Yes, go on, I'm listening.",
     "They are well (only after good news, never after a problem)": "Oh, I'm so happy to hear that.",
+    "They missed a medicine": "Oh, I see. Don't worry, I'll let {family} know.",
+    "They have not eaten": "Oh no, you must be hungry. I'll let {family} know.",
     "They do not feel well": "Oh, I'm sorry to hear that. What is troubling you?",
     "Something small is wrong": "I'm glad you told me. Is it troubling you a lot?",
     "They mention pain": "Oh dear. Is it hurting a lot right now?",
@@ -364,6 +410,8 @@ HINDI_LINES = {
     "Their words made no sense (a bad line)": "माफ़ कीजिए, मुझे ठीक से सुनाई नहीं दिया। फिर से बताइए।",
     "They stopped mid-sentence": "जी, बोलिए, मैं सुन रही हूँ।",
     "They are well (only after good news, never after a problem)": "यह सुनकर अच्छा लगा।",
+    "They missed a medicine": "अच्छा किया कि आपने बताया। मैं {family} को बता दूँगी।",
+    "They have not eaten": "ओह, आपको भूख लगी होगी। मैं {family} को बता दूँगी।",
     "They do not feel well": "ओह, अच्छा किया कि आपने बताया। क्या तकलीफ़ हो रही है?",
     "Something small is wrong": "अच्छा किया कि आपने बताया। क्या तकलीफ़ ज़्यादा है?",
     "They mention pain": "ओह। क्या अभी बहुत दर्द हो रहा है?",
@@ -441,7 +489,12 @@ don't ask about any of them again.
 Never ask the same thing twice. Before each question, look back over the call: skip whatever you have already \
 asked or they have already told you. A short "yes", "good" or "of course" answers the question you just asked. \
 If they say you already asked, or "you asked me twice", they are right and not confused: say sorry lightly, \
-don't flag it, and go on to something new. The phone may also mishear them, so an odd sentence by itself is not confusion.
+don't flag it, and go on to something new. The phone may also mishear them, so an odd sentence by itself is not confusion. \
+An odd word may be a name it misheard, most often {profile.family_name}'s: if that fits, answer as if they had said the name.
+If they ask who {profile.family_name} is, say {profile.family_name} is {profile.elder_name}'s \
+{profile.family_relation}, who set up these calls, and ask kindly if you are speaking with {profile.elder_name}. Asking \
+that, or why you called, is not confusion: somebody else may have picked up. Only if they are {profile.elder_name} \
+and still do not know their own {profile.family_relation}, flag confusion.
 If an answer is only a jumble of words, or words from some other language, the line garbled it. Never guess what \
 it meant, never move on and never count it as a yes: say you didn't catch that, and let them say it again. Leave \
 anything you never heard clearly out of the family's summary.
