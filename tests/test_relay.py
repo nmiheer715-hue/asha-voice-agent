@@ -928,6 +928,73 @@ def test_falls_and_breathing_trouble_always_phone_the_family(category, said, sen
     assert llm.firm_severity({"category": category, "severity": said})["severity"] == sent_as
 
 
+@pytest.mark.parametrize("quote, kept", [
+    ("No. It was finished.", "No. It was finished."),
+    ("it was finished", "it was finished"),
+    ("थोड़ा ठीक नहीं लग रहा है", "थोड़ा ठीक नहीं लग रहा है"),
+    ("I ran out of my tablets.", ""),  # never said
+    ("was fin", ""),  # part of a word
+    ("Okay, bye bye.", ""), ("नहीं, बस।", ""), ("No, nothing.", ""),
+    ("Yeah. Yeah.", ""), ("No.", ""), ("", ""), (None, ""),
+])
+def test_only_words_the_caller_really_said_are_quoted(quote, kept):
+    turns = ["No. It was finished.", "मुझे थोड़ा ठीक नहीं लग रहा है।", "Yeah. Yeah.", "No, nothing.", "नहीं, बस।", "Okay, bye bye."]
+    assert llm.checked_quote(quote, turns) == kept
+
+
+def test_family_texts_carry_the_callers_own_words(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setattr(alerts, "DB_PATH", tmp_path / "t.db")
+    monkeypatch.setattr(telephony, "send_sms", lambda to, body: sent.append(body) or "SM1")
+    p = profiles.DEMO
+    asyncio.run(alerts.red_flag(p, "CA1", "other", "medium", "Kamala ji isn\u2019t feeling well.", "थोड़ा ठीक नहीं लग रहा है"))
+    asyncio.run(alerts.red_flag(p, "CA1", "pain", "low", "Mild knee pain."))
+    asyncio.run(alerts.text_summary(p, "Slept badly (एम्लोडिपिन and मेटफॉर्मिन).", "I can't sleep last night."))
+    assert sent[0].startswith("Asha alert (MEDIUM): Kamala ji isn't feeling well.\n"
+                              'Kamala ji said: "थोड़ा ठीक नहीं लग रहा है"\n[another concern, ')
+    assert "Kamala ji - Mild knee pain. [pain, " in sent[1] and "said:" not in sent[1]
+    assert 'Slept badly.\nKamala ji said: "I can\'t sleep last night."\nLast 7 days:' in sent[2]
+    assert "another concern mentioned once" in sent[2] and "other mentioned" not in sent[2]
+
+
+@pytest.mark.parametrize("asha, caller, asks", [
+    ("Is there anything you need at home right now?", "Yeah.", True),
+    ("Anything else on your mind?", "[System note: x]\nYes, please.", True),
+    ("क्या आपको किसी चीज़ की ज़रूरत है?", "हाँ जी।", True),
+    ("Is there anything you need at home?", "No.", False),
+    ("Is there anything you need at home?", "Yes, some milk.", False),
+    ("Have you eaten properly today?", "Yeah.", False),
+])
+def test_yes_i_need_something_is_followed_up(asha, caller, asks):
+    messages = [{"role": "assistant", "content": [text_block(asha)]}, {"role": "user", "content": caller}]
+    assert bool(llm.yes_note(messages)) is asks
+
+
+def test_a_neighbours_words_are_not_put_in_the_elders_mouth():
+    assert alerts._said(profiles.DEMO, "She went out this morning.").startswith("\nHeard on the call:")
+    assert alerts._said(profiles.DEMO, "I fell on the stairs.").startswith("\nKamala ji said:")
+
+
+@pytest.mark.parametrize("said", ["Yes, I took both tablets.", "हाँ, दोनों दवाई ले ली।", "Dono dawai le li."])
+def test_both_tablets_answers_for_both(said):
+    note = llm.asked_note([{"role": "user", "content": said}])
+    assert "tablet" in note.split("Not asked yet")[0] and "tablet" not in note.split("Not asked yet")[1]
+
+
+def test_an_english_reply_that_drifts_into_hindi_is_cut(monkeypatch):
+    async def one(system, messages):
+        for chunk in ("I'm calling Ramesh now. ", "कृपया ", "बताइए"):
+            yield chunk
+        yield llm.StepDone(content=[text_block("I'm calling Ramesh now. कृपया बताइए")], stop_reason="end_turn")
+
+    async def run():
+        return [i async for i in llm.stream_step(llm.ENGLISH_CALL, [{"role": "user", "content": "I feel breathless."}])]
+
+    monkeypatch.setattr(llm, "_one_step", one)
+    *spoken, done = asyncio.run(run())
+    assert "".join(spoken).strip() == done.content[0]["text"] == "I'm calling Ramesh now."
+
+
 def test_talking_over_a_nudge_keeps_the_question_they_heard():
     session = main.CallSession(None)
     session.messages = [{"role": "assistant", "content": "Have you eaten properly today?"}]

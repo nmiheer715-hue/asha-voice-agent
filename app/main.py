@@ -374,7 +374,7 @@ class CallSession:
         self.end_reason = ""
         self.caller_turns: list[str] = []  # what the caller said, without system notes
         self.flagged_turn = 0  # the caller turn in which the last alert was sent
-        self.summary: tuple[str, bool] | None = None  # sent once, when the call really ends
+        self.summary: tuple[str, bool, str] | None = None  # sent once, when the call really ends
         self.handing_off = False  # once set, the call is moving to the family conference
         self.silence_task: asyncio.Task | None = None
         self.english_turns = 0  # English sentences in a row on a Hindi call
@@ -457,7 +457,8 @@ class CallSession:
                 return refusal, True
             self.flagged_turn = len(self.caller_turns)
             status = await alerts.red_flag(
-                self.profile, self.call_sid, args["category"], args["severity"], args["summary"]
+                self.profile, self.call_sid, args["category"], args["severity"], args["summary"],
+                llm.checked_quote(args.get("quote"), self.caller_turns),
             )
             if args["severity"] == "high":
                 status += " " + await self.call_family(args["summary"])
@@ -469,7 +470,8 @@ class CallSession:
             refusal = llm.end_call_refusal(args["reason"], self.caller_turns)
             if refusal:
                 return refusal, True
-            self.summary = (args["summary"], args["medicines_taken"])
+            quote = llm.checked_quote(args.get("quote"), self.caller_turns)
+            self.summary = (args["summary"], args["medicines_taken"], quote)
             self.end_requested, self.end_reason = True, args["reason"]
             return llm.END_ACCEPTED, False
         return "unknown tool", True
@@ -697,9 +699,9 @@ class CallSession:
         """Log and text the summary once. Not at end_call: the caller may still speak up and carry on."""
         if self.summary is None:
             return
-        (text, taken), self.summary = self.summary, None
+        (text, taken, quote), self.summary = self.summary, None
         alerts.record_summary(self.profile, self.call_sid, text, taken)
-        _spawn(alerts.text_summary(self.profile, text))
+        _spawn(alerts.text_summary(self.profile, text, quote))
 
     def close(self) -> None:
         self.deliver_summary()  # they hung up during the goodbye

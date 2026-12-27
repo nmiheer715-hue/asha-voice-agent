@@ -69,8 +69,14 @@ TOOLS = [
                     "description": "One plain sentence for the family, always in English even if the call is in "
                     "Hindi, close to the person's own words. No diagnosis.",
                 },
+                "quote": {
+                    "type": "string",
+                    "description": "The person's own words about this problem, copied exactly from one thing they said, in "
+                    "the language they said it: one short sentence. Never translate or tidy it. Empty if their words were "
+                    "garbled or are only a yes or no.",
+                },
             },
-            "required": ["category", "severity", "summary"],
+            "required": ["category", "severity", "summary", "quote"],
             "additionalProperties": False,
         },
     },
@@ -100,9 +106,15 @@ TOOLS = [
             "properties": {
                 "summary": {
                     "type": "string",
-                    "description": "Two sentences for the family, always in English: how they sounded, medicines taken or "
-                    "missed, anything notable. Only what they told you: if something was not asked, not heard or not "
+                    "description": "Two or three sentences for the family, always in English and in English letters, medicine names "
+                    "too: how they slept (always, if they told you), medicines taken or "
+                    "missed, food, anything they need, anything notable. Only what they told you: if something was not asked, not heard or not "
                     "answered, never report it as fine. Leave it out or say it was not covered.",
+                },
+                "quote": {
+                    "type": "string",
+                    "description": "The one thing they said that matters most to the family, copied exactly from the call, "
+                    "in the language they said it: one short sentence. Never translate or tidy it. Empty if nothing stands out.",
                 },
                 "medicines_taken": {"type": "boolean", "description": "false only if they said they missed a dose."},
                 "reason": {
@@ -113,7 +125,7 @@ TOOLS = [
                     'every step is done, "someone_else_answered" if the person is not available.',
                 },
             },
-            "required": ["summary", "medicines_taken", "reason"],
+            "required": ["summary", "quote", "medicines_taken", "reason"],
             "additionalProperties": False,
         },
     },
@@ -222,6 +234,33 @@ def firm_severity(alert: dict) -> dict:
     return {**alert, "severity": "high"} if alert["category"] in ("fall", "breathing") else alert
 
 
+BARE_ANSWERS = {"yes", "yeah", "yep", "ya", "yah", "no", "nope", "ok", "okay", "ji", "haan", "han", "nahi", "nahin", "please",
+                "हाँ", "हां", "हा", "जी", "नहीं", "नही", "ओके"}
+# Goodbyes and "no, nothing" say nothing to the family either.
+NOT_WORTH_QUOTING = BARE_ANSWERS | {"bye", "goodbye", "good", "thank", "thanks", "you", "so", "very", "much", "nothing", "else",
+                                    "that's", "all", "bas", "बस", "कुछ", "और", "नमस्ते", "namaste", "धन्यवाद", "शुक्रिया"}
+QUOTE_LIMIT = 120
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[^\W_](?:[\w\u0900-\u0963']*)", text.lower().replace("\u2019", "'"))
+
+
+def checked_quote(quote: Any, caller_turns: list[str]) -> str:
+    """The quote if the caller really said it, else "". The family must never read words the model made up."""
+    if not isinstance(quote, str):
+        return ""
+    quote = " ".join(quote.split()).strip("\"'\u201c\u201d ")
+    words = _words(quote)
+    if len(words) < 2 or not set(words) - NOT_WORTH_QUOTING:
+        return ""
+    if not any(f" {' '.join(words)} " in f" {' '.join(_words(turn))} " for turn in caller_turns):
+        return ""
+    if len(quote) > QUOTE_LIMIT:
+        quote = quote[:QUOTE_LIMIT].rsplit(" ", 1)[0] + "..."
+    return quote
+
+
 def flag_refusal(alert: dict, caller_turns: list[str]) -> str | None:
     """Why an alert looks like a mistake, or None. The model can always send it again, so no real alert is blocked."""
     if alert["category"] == "other" and alert["severity"] == "low":
@@ -292,7 +331,9 @@ ENGLISH_LINES = {
     "Last night's medicine": "And your <sugar> tablet last night, did you have it?",
     "Food": "Have you eaten properly today?",
     "Needs": "Is there anything you need at home?",
+    "They say yes, they need something": "Of course. Tell me, what do you need?",
     "Anything else": "Anything else on your mind? I have time.",
+    "They slept badly": "Oh, a night without sleep is hard.",
     "They complain that you asked twice (never otherwise)": "Oh, sorry, I did ask you that.",
     "Their words made no sense (a bad line)": "Sorry, I didn't catch that. Could you say it once more?",
     "They stopped mid-sentence": "Yes, go on, I'm listening.",
@@ -314,7 +355,9 @@ HINDI_LINES = {
     "Last night's medicine": "क्या आपने कल रात <medicine> ली थी?",
     "Food": "क्या आपने आज खाना खाया?",
     "Needs": "क्या आपको किसी चीज़ की ज़रूरत है?",
+    "They say yes, they need something": "जी ज़रूर, बताइए, क्या चाहिए?",
     "Anything else": "क्या कोई और बात है जो आप बताना चाहें?",
+    "They slept badly": "ओह, नींद न आए तो दिन भारी लगता है।",
     "They complain that you asked twice (never otherwise)": "माफ़ कीजिए, यह तो मैं पूछ चुकी हूँ।",
     "Their words made no sense (a bad line)": "माफ़ कीजिए, मुझे ठीक से सुनाई नहीं दिया। फिर से बताइए।",
     "They stopped mid-sentence": "जी, बोलिए, मैं सुन रही हूँ।",
@@ -389,7 +432,7 @@ have answered.
 2. Their medicines, one at a time. If they already said they took both or all of them, that is the answer: \
 don't ask about any of them again.
 {meds}
-3. Whether they have eaten, and anything they need.
+3. Whether they have eaten, and anything they need. If they only say "yes" to needing something, ask what it is.
 4. Ask if there is anything else they want to say, and wait for the answer.
 5. Only then call end_call. Do not say goodbye yourself: it is spoken for you when end_call is accepted.
 
@@ -491,11 +534,40 @@ def cut_short(messages: list[dict], heard: str) -> str:
             "if it is only a yes or okay, it belongs to the question before.)")
 
 
+BOTH_TABLETS = r"\b(?:both|all)\b[^.!?]{0,20}\b(?:tablets?|medicines?|pills?)\b|\bdono[n]? (?:dawai|dawa|goli)|दोनों? (?:दवा|गोली)"
+OPEN_OFFERS = QUESTIONS["what they need"] + r"|anything else[^.!]*\?|कोई और बात[^।!]*\?"
+
+
+def yes_note(messages: list[dict]) -> str:
+    """A bare "yes" to "is there anything you need?" means there is something: the model used to move on."""
+    if len(messages) < 2 or messages[-1]["role"] != "user":
+        return ""
+    content = messages[-1]["content"]
+    last = content if isinstance(content, str) else (_block(content[-1]).get("text") or "" if content else "")
+    words = set(_words(last.strip().split("\n")[-1]))  # system notes come before the caller's words
+    if not words or words - BARE_ANSWERS or words & {"no", "nope", "nahi", "nahin", "नहीं", "नही"}:
+        return ""
+    for message in reversed(messages[:-1]):
+        if message["role"] == "assistant":
+            said = message["content"]
+            said = said if isinstance(said, str) else " ".join(_block(b).get("text") or "" for b in said)
+            if said.strip():
+                if re.search(OPEN_OFFERS, said, re.I):
+                    return ("\n\nThey just said yes: there is something they need or want to say, and you do not know what. "
+                            "Ask only what it is. Do not go on to anything else and do not end the call.")
+                return ""
+    return ""
+
+
 def asked_note(messages: list[dict]) -> str:
     """Tells the model which check-in questions it has already asked: left to itself, it asks some twice."""
     spoken = [b.get("text", "") for m in messages if m["role"] == "assistant"
               for b in ([{"text": m["content"]}] if isinstance(m["content"], str) else map(_block, m["content"]))]
     asked = [topic for topic, pattern in QUESTIONS.items() if any(re.search(pattern, s or "", re.I) for s in spoken)]
+    if any(re.search(BOTH_TABLETS, m["content"] if isinstance(m["content"], str)
+                     else " ".join(_block(b).get("text") or "" for b in m["content"]), re.I)
+           for m in messages if m["role"] == "user"):  # they answered for both at once
+        asked += [topic for topic in ("the morning tablet", "last night's tablet") if topic not in asked]
     if not asked:
         return ""
     left = [topic for topic in QUESTIONS if topic not in asked]
@@ -515,6 +587,13 @@ def _still_silent(messages: list[dict]) -> bool:
         elif not any(b.get("type") == "tool_result" for b in blocks):
             return True
     return True
+
+
+def _english_part(done: "StepDone") -> "StepDone":
+    """The same step with its text cut where it turned into Hindi: the history must match what was heard."""
+    content = [{**b, "text": re.split(r"[\u0900-\u097F]", b["text"])[0].rstrip()} if b.get("type") == "text" else b
+               for b in map(_block, done.content)]
+    return replace(done, content=content)
 
 
 class _SpokenJson(Exception):
@@ -550,9 +629,10 @@ async def stream_step(system: str, messages: list[dict]) -> AsyncIterator[str | 
     red flag would be lost, so ask again; if it stays empty, raise, and the caller is asked to repeat. The same
     goes for a badly formed tool call, and for a Hindi reply to an English caller.
     """
-    system += asked_note(messages)
+    system += asked_note(messages) + yes_note(messages)
     said = mute = False
     for attempt in range(3):
+        drifted = False
         asked = False  # one question a turn: anything after it is dropped, and not counted as asked
         try:
             async for item in _one_step(system, messages):
@@ -565,6 +645,15 @@ async def stream_step(system: str, messages: list[dict]) -> AsyncIterator[str | 
                         item, asked = item[:item.index("?") + 1], True
                 elif asked:
                     item = _until_question(item)
+                if said and ENGLISH_CALL in system:
+                    # It drifted into Hindi after an English sentence: keep only the English.
+                    if isinstance(item, StepDone):
+                        item = _english_part(item) if drifted else item
+                    elif drifted:
+                        continue
+                    elif hindi := re.search(r"[\u0900-\u097F]", item):
+                        log.warning("English reply drifted into Hindi, cut short")
+                        item, drifted = item[:hindi.start()], True
                 if (isinstance(item, str) and not said and attempt < 2 and ENGLISH_CALL in system
                         and re.search(r"[\u0900-\u097F]", item)):
                     raise _WrongLanguage
@@ -588,7 +677,7 @@ async def stream_step(system: str, messages: list[dict]) -> AsyncIterator[str | 
                 raise
             log.warning("bad tool call from the model, asking again")
             system += ("\n\nYour last tool call was rejected because its fields were wrong. Use exactly the fields "
-                       "in the tool's definition. For end_call: summary, medicines_taken and reason.")
+                       "in the tool's definition. For end_call: summary, quote, medicines_taken and reason.")
             mute = said
     raise RuntimeError("the model kept returning an empty reply")
 

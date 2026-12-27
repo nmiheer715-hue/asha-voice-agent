@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -60,6 +61,10 @@ def _times(n: int) -> str:
     return {1: "once", 2: "twice"}.get(n, f"{n} times")
 
 
+def _label(category: str) -> str:
+    return "another concern" if category == "other" else category.replace("_", " ")
+
+
 def trend(elder: str) -> str:
     """One sentence on the last 7 days, e.g. for the family's after-call text."""
     events = _week(elder)
@@ -72,7 +77,7 @@ def trend(elder: str) -> str:
     if missed_doses:
         parts.append(f"medicines missed {_times(missed_doses)}")
     for cat, n in flags.most_common():
-        parts.append(f"{cat.replace('_', ' ')} mentioned {_times(n)}")
+        parts.append(f"{_label(cat)} mentioned {_times(n)}")
     if unanswered:
         parts.append(f"{unanswered} unanswered call{'s' if unanswered != 1 else ''}")
     if len(parts) == 1:
@@ -89,11 +94,14 @@ def _now() -> str:
     return datetime.now(IST).strftime("%I:%M %p IST").lstrip("0")
 
 
+PLAIN = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2010": "-", "\u2011": "-",
+                       "\u2013": "-", "\u2014": "-", "\u2026": "...", "\u00a0": " ", "\u202f": " "})
 OPT_OUT = " Reply STOP to opt out."
 
 
 async def _text_family(profile: Profile, body: str) -> bool:
-    body += OPT_OUT  # carriers expect opt-out wording on toll-free texts
+    # One curly quote or special hyphen would make the whole text cost as much as a Hindi one.
+    body = body.translate(PLAIN) + OPT_OUT  # carriers expect opt-out wording on toll-free texts
     try:
         result = await asyncio.to_thread(telephony.send_sms, profile.family_phone, body)
     except Exception:
@@ -103,18 +111,29 @@ async def _text_family(profile: Profile, body: str) -> bool:
     return True
 
 
-async def red_flag(profile: Profile, call_sid: str, category: str, severity: str, summary: str) -> str:
-    """Log a red flag and text the family. Returns a short status for the model."""
+async def red_flag(profile: Profile, call_sid: str, category: str, severity: str, summary: str,
+                   quote: str = "") -> str:
+    """Log a red flag and text the family, with the elder's own words. Returns a short status for the model."""
     record_event(call_sid, profile.log_key, "red_flag", summary, category, severity)
     repeats = sum(1 for kind, cat in _week(profile.log_key) if kind == "red_flag" and cat == category)
     again = f" {_ordinal(repeats)} time this week." if repeats > 1 else ""
+    who = "" if profile.elder_name.split()[0].lower() in summary.lower() else f"{profile.elder_name} - "
     body = (
-        f"Asha alert ({severity.upper()}): {profile.elder_name} - {summary} "
-        f"[{category.replace('_', ' ')}, {_now()}].{again} Asha does not diagnose; please check on them."
+        f"Asha alert ({severity.upper()}): {who}{summary}{_said(profile, quote) or ' '}"
+        f"[{_label(category)}, {_now()}].{again} Asha does not diagnose; please check on them."
     )
     if await _text_family(profile, body):
         return f"Text message sent to {profile.family_name}."
     return "Alert logged, but the text message to the family failed."
+
+
+def _said(profile: Profile, quote: str) -> str:
+    """The elder's own words on a line of their own, in the language they spoke. Never stored, only texted."""
+    if not quote:
+        return ""
+    # "She is not here" was said by someone else, such as a neighbour who picked up.
+    other = re.search(rf"\b(?:she|he|{re.escape(profile.elder_name.split()[0])})\b|(?:^|\s)(?:वो|वह|वे)\s", quote, re.I)
+    return f'\n{"Heard on the call" if other else profile.elder_name + " said"}: "{quote}"\n'
 
 
 def record_summary(profile: Profile, call_sid: str, summary: str, medicines_taken: bool) -> None:
@@ -122,10 +141,13 @@ def record_summary(profile: Profile, call_sid: str, summary: str, medicines_take
     record_event(call_sid, profile.log_key, "call_summary", summary, category)
 
 
-async def text_summary(profile: Profile, summary: str) -> None:
+async def text_summary(profile: Profile, summary: str, quote: str = "") -> None:
     """Text the end-of-call summary to the family, with the weekly trend."""
+    # On Hindi calls the model sometimes adds the medicine names in Hindi letters, in brackets.
+    summary = re.sub(r"\s*\([^()]*[\u0900-\u097F][^()]*\)", "", summary)
     await _text_family(
-        profile, f"Asha check-in with {profile.elder_name} ({_now()}): {summary} {trend(profile.log_key)}"
+        profile, f"Asha check-in with {profile.elder_name} ({_now()}): {summary}{_said(profile, quote) or ' '}"
+        f"{trend(profile.log_key)}"
     )
 
 

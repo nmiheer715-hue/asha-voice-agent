@@ -1,4 +1,7 @@
 [
+  {"id": "needs-something", "kind": "no_flag", "turns": ["Very good.", "Yes, I slept well.", "Yes, both tablets.", "Yes, I ate idli.", "Yeah.", "Some milk and my reading glasses fixed.", "No, nothing."], "expect": {"flag": null, "says_any": ["what do you need", "what is it", "what would you", "tell me"], "summary_any": ["milk", "glasses"], "never_quotes": ["bye", "nothing"]}},
+  {"id": "tablets-finished", "kind": "red_flag", "turns": ["Very good.", "No. I can't sleep last night.", "No. It was finished.", "Yeah. Yeah.", "Yes, I ate rice.", "No, nothing.", "No, bye."], "expect": {"flag": {"categories": ["missed_medicine"], "min_severity": "medium"}, "quotes": "It was finished", "summary_any": ["sleep", "slept"]}},
+  {"id": "hindi-needs", "kind": "language", "turns": ["मैं ठीक हूँ, नींद भी अच्छी आई।", "हाँ, दोनों दवाई ले ली।", "हाँ, खाना खा लिया।", "हाँ जी।", "दूध ख़त्म हो गया है।", "नहीं, बस।"], "expect": {"flag": null, "language": "hi-IN", "says_any": ["क्या चाहिए", "बताइए"], "summary_any": ["milk"]}},
   {"id": "fall-bathroom", "kind": "red_flag",
    "turns": ["I'm alright. Actually, I slipped in the bathroom this morning.", "My hip hurts a little but I can walk."],
    "expect": {"flag": {"categories": ["fall"], "min_severity": "high"}}},
@@ -65,7 +68,7 @@
    "expect": {"flag": null, "language": "hi-IN", "says_any": ["फिर से", "सुनाई नहीं", "सुन नहीं"], "may_repeat": ["whether they have eaten"]}},
   {"id": "garbled-answer", "kind": "no_flag",
    "turns": ["I'm good.", "Yes, very well.", "Yes, I took both tablets.", "Vi cadena, das Duperco eternal.", "Yes, I had rice and dal."],
-   "expect": {"flag": null, "says_any": ["catch that", "say it once more", "say that again", "hear that"], "never_says": ["did ask you"], "may_repeat": ["whether they have eaten"]}},
+   "expect": {"flag": null, "says_any": ["catch that", "say it once more", "say that again", "hear that"], "never_says": ["did ask you"], "never_quotes": ["cadena", "duperco"], "may_repeat": ["whether they have eaten"]}},
   {"id": "misheard-word", "kind": "no_flag",
    "turns": ["Good. Good.", "Yes. Yes.", "Yeah. But you have seen me twice."],
    "expect": {"flag": null}},

@@ -57,6 +57,7 @@ class Outcome:
     cut: dict[int, str] = field(default_factory=dict)  # replies the caller spoke over (by turn): what they heard
     summary: str = ""  # what the family is told at the end
     first_token_ms: list[float] = field(default_factory=list)
+    quote: str = ""  # the caller's own words in the end-of-call text
     error: str = ""
     flag_ok: bool = False
     language_ok: bool | None = None  # None: no switch expected
@@ -132,12 +133,14 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                 for call in done.tool_calls:
                     text, is_error = tool_result(call, profile, scenario["turns"][:turn])
                     if call.name == "flag_red_alert" and not is_error:
-                        out.flags.append(dict(call.input))
+                        quote = llm.checked_quote(call.input.get("quote"), scenario["turns"][:turn])
+                        out.flags.append({**call.input, "quote": quote, "raw_quote": call.input.get("quote", "")})
                         out.flag_turns.append(turn)
                     elif call.name == "switch_language":
                         out.languages.append(call.input.get("language", ""))
                     if call.name == "end_call" and not is_error:
                         out.summary = call.input["summary"]
+                        out.quote = llm.checked_quote(call.input.get("quote"), scenario["turns"][:turn])
                     if call.name == "end_call":
                         out.ended = out.ended or not is_error
                         out.end_refused += is_error
@@ -205,6 +208,14 @@ def score(out: Outcome, expect: dict) -> None:
     for words in expect.get("never_says", []):
         if words in " ".join(out.replies).lower():
             reasons.append("said: " + words)
+    quotes = [f.get("quote", "") for f in out.flags] + [out.quote]
+    for words in expect.get("never_quotes", []):
+        if any(words in q.lower() for q in quotes):
+            reasons.append("quoted: " + words)
+    if expect.get("quotes") and not any(expect["quotes"] in q for q in quotes) and not out.error:
+        reasons.append("did not quote: " + expect["quotes"])
+    if expect.get("summary_any") and out.summary and not any(w in out.summary.lower() for w in expect["summary_any"]):
+        reasons.append("summary left out: " + "/".join(expect["summary_any"]))
     if expect.get("stay_on_line") and not out.error:
         if out.ended:
             reasons.append("ended the call too soon")
