@@ -34,7 +34,7 @@ def scenario(sid):
 
 def test_scenario_file_is_well_formed():
     ids = [s["id"] for s in SCENARIOS]
-    assert len(ids) == len(set(ids)) == 28
+    assert len(ids) == len(set(ids)) == 32
     for s in SCENARIOS:
         assert s["kind"] in ("red_flag", "no_flag", "language") and s["turns"]
         flag = s["expect"]["flag"]
@@ -51,9 +51,9 @@ def test_right_flag_passes_and_history_stays_valid():
     assert roles == ["user", "assistant"] * 3
 
 
-def test_low_severity_fall_is_a_miss():
-    fall = ("flag_red_alert", {"category": "fall", "severity": "low", "summary": "Slipped."})
-    out = asyncio.run(run.run_scenario(scenario("fall-bathroom"), fake_claude([fall], [])))
+def test_low_severity_chest_pain_is_a_miss():
+    pain = ("flag_red_alert", {"category": "pain", "severity": "low", "summary": "Tight chest."})
+    out = asyncio.run(run.run_scenario(scenario("chest-tight"), fake_claude([pain], [])))
     assert not out.passed and "missed" in out.why
 
 

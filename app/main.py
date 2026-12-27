@@ -451,6 +451,7 @@ class CallSession:
             return json.dumps({"INVALID_INPUT": error}), True
         args = call.input
         if call.name == "flag_red_alert":
+            args = llm.firm_severity(args)
             refusal = llm.flag_refusal(args, self.caller_turns)
             if refusal:
                 return refusal, True
@@ -679,7 +680,7 @@ class CallSession:
         elif self.language == "hi-IN":
             # Two full English sentences in a row: one alone may be a Hindi speaker mixing languages.
             self.english_turns = self.english_turns + 1 if llm.speaks_english(said) else 0
-            if self.english_turns == 2:
+            if self.english_turns == 2 or llm.asks_for_english(said):
                 await self.set_language("en-IN")
                 self.pending_notes.append(llm.ENGLISH_NOTE)
 
@@ -687,10 +688,10 @@ class CallSession:
         self.language = code
         self.english_turns = 0
         self.system = llm.system_prompt(self.profile, self.greeting, code)
-        change = {"type": "language", "ttsLanguage": code}
-        if HEARING != "multi":  # "multi" keeps hearing both languages
-            change["transcriptionLanguage"] = code
-        await self.send(change)
+        # Hindi speech recognition also understands mixed-in English. "multi" turned some Hindi answers into
+        # Spanish-looking nonsense, so it is only used until the caller speaks Hindi.
+        hearing = HEARING if HEARING == "multi" and code == "en-IN" else code
+        await self.send({"type": "language", "ttsLanguage": code, "transcriptionLanguage": hearing})
 
     def deliver_summary(self) -> None:
         """Log and text the summary once. Not at end_call: the caller may still speak up and carry on."""

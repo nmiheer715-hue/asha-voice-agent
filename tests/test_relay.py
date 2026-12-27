@@ -3,6 +3,7 @@
 import asyncio
 import dataclasses
 import json
+import re
 import sqlite3
 import time
 from urllib.parse import quote
@@ -155,7 +156,7 @@ def test_switch_language_sends_language_message(monkeypatch):
         ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hindi mein baat karo", "last": True}))
         msgs = read_until_last(ws)
-    assert msgs[0] == {"type": "language", "ttsLanguage": "hi-IN"}
+    assert msgs[0] == {"type": "language", "ttsLanguage": "hi-IN", "transcriptionLanguage": "hi-IN"}
 
 
 def test_end_call_sends_end_after_goodbye(monkeypatch, sent):
@@ -663,7 +664,7 @@ def test_hindi_caller_gets_the_hindi_voice_without_the_model_asking(monkeypatch)
             ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "मैं गिर गई", "last": True}))
             msgs = read_until_last(ws)
             if len(fake.calls) == 1:
-                assert msgs[0] == {"type": "language", "ttsLanguage": "hi-IN"}
+                assert msgs[0] == {"type": "language", "ttsLanguage": "hi-IN", "transcriptionLanguage": "hi-IN"}
         assert all(m["type"] != "language" for m in msgs)
     assert "Reply in Hindi" in fake.calls[0][-1]["content"]
 
@@ -675,8 +676,19 @@ def test_two_english_sentences_bring_the_english_voice_back(monkeypatch):
         spoken = []
         for said in ("मैं ठीक हूँ", "I slept very well.", "Yes.", "I took my tablet.", "I had some breakfast."):
             ws.send_text(json.dumps({"type": "prompt", "voicePrompt": said, "last": True}))
-            spoken.append([m["ttsLanguage"] for m in read_until_last(ws) if m["type"] == "language"])
-    assert spoken == [["hi-IN"], [], [], [], ["en-IN"]]
+            spoken.append([(m["ttsLanguage"], m["transcriptionLanguage"]) for m in read_until_last(ws) if m["type"] == "language"])
+    # Back in English it listens for both languages again.
+    assert spoken == [[("hi-IN", "hi-IN")], [], [], [], [("en-IN", "multi")]]
+
+
+@pytest.mark.parametrize("said, asks, english", [
+    ("Can you speak English please?", True, True), ("प्लीज स्पीक इंग्लिश", True, False),
+    ("अंग्रेज़ी में बात करो", True, False), ("आई स्लेप्ट वेरी वेल", False, True),
+    ("मैंने सारी गोलियां तो ली थी but अभी भी थोड़ा महसूस हो रही है.", False, False),
+    ("मेरी बेटी आई थी", False, False), ("मुझे अंग्रेज़ी नहीं आती", False, False),
+])
+def test_hearing_english_on_a_hindi_call(said, asks, english):
+    assert (llm.asks_for_english(said), llm.speaks_english(said)) == (asks, english)
 
 
 @pytest.mark.parametrize("chunks, spoken", [
@@ -865,6 +877,55 @@ def test_the_goodbye_is_fixed_and_said_once(monkeypatch, sent, language, text, r
         assert "".join(m["token"] for m in read_until_last(ws) if m["type"] == "text") == expected
         assert json.loads(ws.receive_text())["type"] == "end"
     assert len(fake.calls) == 1  # the model is not asked to write a goodbye
+
+
+def test_no_hindi_in_the_english_prompt():
+    """Hindi examples there made the model answer English callers in Hindi."""
+    assert not re.search(r"[\u0900-\u097F]", llm.system_prompt(profiles.DEMO, main.WELCOME, "en-IN"))
+
+
+def test_one_question_a_turn_and_no_spoken_json(monkeypatch):
+    replies = [['{"summary": "Fine."}'], ["Good to hear. Have you eaten to", "day? Is there anything you need at home? Bye."]]
+
+    async def one(system, messages):
+        chunks = replies.pop(0)
+        for chunk in chunks:
+            yield chunk
+        yield llm.StepDone(content=[text_block("".join(chunks))], stop_reason="end_turn")
+
+    async def run():
+        return [i async for i in llm.stream_step("", [{"role": "user", "content": "Yes."}])]
+
+    monkeypatch.setattr(llm, "_one_step", one)
+    *spoken, done = asyncio.run(run())
+    assert "".join(spoken) == "Good to hear. Have you eaten today?"
+    # The dropped question can still be asked later.
+    note = llm.asked_note([{"role": "assistant", "content": done.content}])
+    assert "what they need" in note.split("Not asked yet")[1]
+
+
+def test_asha_does_not_hang_up_right_after_asking(monkeypatch):
+    calls = [llm.ToolCall("t1", "flag_red_alert", {}), llm.ToolCall("t2", "end_call", {})]
+
+    async def one(system, messages):
+        yield "Do you need anything?"
+        yield llm.StepDone(content=[text_block("Do you need anything?"),
+                                    *({"type": "tool_use", "id": c.id, "name": c.name, "input": {}} for c in calls)],
+                           stop_reason="tool_use", tool_calls=calls)
+
+    async def run():
+        return [i async for i in llm.stream_step("", [{"role": "user", "content": "Yes."}])]
+
+    monkeypatch.setattr(llm, "_one_step", one)
+    done = asyncio.run(run())[-1]
+    assert [c.name for c in done.tool_calls] == ["flag_red_alert"]
+    assert [b.get("name") for b in done.content] == [None, "flag_red_alert"]
+
+
+@pytest.mark.parametrize("category, said, sent_as", [
+    ("breathing", "medium", "high"), ("fall", "low", "high"), ("pain", "low", "low"), ("dizziness", "medium", "medium")])
+def test_falls_and_breathing_trouble_always_phone_the_family(category, said, sent_as):
+    assert llm.firm_severity({"category": category, "severity": said})["severity"] == sent_as
 
 
 def test_talking_over_a_nudge_keeps_the_question_they_heard():

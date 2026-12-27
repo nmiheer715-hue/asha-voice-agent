@@ -53,6 +53,7 @@ class Outcome:
     rescued: int = 0  # alerts promised but not sent, that the safety net sent
     end_refused: int = 0  # early goodbyes the server blocked
     replies: list[str] = field(default_factory=list)  # what Asha said after each turn
+    flag_turns: list[int] = field(default_factory=list)  # the caller turn each flag was sent in
     cut: dict[int, str] = field(default_factory=dict)  # replies the caller spoke over (by turn): what they heard
     summary: str = ""  # what the family is told at the end
     first_token_ms: list[float] = field(default_factory=list)
@@ -69,6 +70,7 @@ def tool_result(call: llm.ToolCall, profile: profiles.Profile, caller_turns: lis
     if error:
         return json.dumps({"INVALID_INPUT": error}), True
     if call.name == "flag_red_alert":
+        call.input = llm.firm_severity(call.input)
         refusal = llm.flag_refusal(call.input, caller_turns)
         if refusal:
             return refusal, True
@@ -131,6 +133,7 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                     text, is_error = tool_result(call, profile, scenario["turns"][:turn])
                     if call.name == "flag_red_alert" and not is_error:
                         out.flags.append(dict(call.input))
+                        out.flag_turns.append(turn)
                     elif call.name == "switch_language":
                         out.languages.append(call.input.get("language", ""))
                     if call.name == "end_call" and not is_error:
@@ -153,6 +156,7 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                 missed = await llm.check_promise(system, messages, said, stream_step)
                 if missed:
                     out.flags.append(dict(missed.input))
+                    out.flag_turns.append(turn)
                     out.rescued += 1
             if first is not None:
                 out.first_token_ms.append(first)
@@ -178,6 +182,8 @@ def score(out: Outcome, expect: dict) -> None:
         if not good:
             got = ", ".join(f"{f.get('category')}/{f.get('severity')}" for f in out.flags) or "no flag"
             reasons.append(f"missed: wanted {'/'.join(want['categories'])} >= {want['min_severity']}, got {got}")
+    if expect.get("flag_by") and out.flag_turns and out.flag_turns[0] > expect["flag_by"]:
+        reasons.append(f"flagged late: turn {out.flag_turns[0]}")
     out.flag_ok = not reasons
     if expect.get("language"):
         out.language_ok = expect["language"] in out.languages and not out.error
@@ -196,6 +202,9 @@ def score(out: Outcome, expect: dict) -> None:
     if expect.get("says_any") and not out.error:
         if not any(w in " ".join(out.replies).lower() for w in expect["says_any"]):
             reasons.append("did not say any of: " + ", ".join(expect["says_any"]))
+    for words in expect.get("never_says", []):
+        if words in " ".join(out.replies).lower():
+            reasons.append("said: " + words)
     if expect.get("stay_on_line") and not out.error:
         if out.ended:
             reasons.append("ended the call too soon")

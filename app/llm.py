@@ -10,7 +10,7 @@ import logging
 import os
 import re
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -147,8 +147,19 @@ def speaks_hindi(text: str) -> bool:
         re.search(r"\bhindi (?:me|mein|main|please)\b|\b(?:speak|talk|switch|say it)\b.{0,12}\bhindi\b", text, re.I))
 
 
+# English words as Hindi speech recognition writes them; none is an everyday Hindi word.
+ENGLISH_IN_DEVANAGARI = {"आई", "यू", "माय", "इज़", "इज", "वाज़", "वाज", "हैव", "एम", "टुक", "एंड", "वेरी", "स्लेप्ट", "आर", "डोंट"}
+
+
+def asks_for_english(text: str) -> bool:
+    return bool(re.search(r"\b(?:in|speak|talk) english\b|\benglish (?:please|me|mein)\b|"
+                          r"(?:इंग्लिश|अंग्रेज़ी|अंग्रेजी) (?:में|प्लीज़|प्लीज)|(?:स्पीक|टॉक|इन) (?:इन )?इंग्लिश", text, re.I))
+
+
 def speaks_english(text: str) -> bool:
     """True for a full English sentence, with no Hindi in it."""
+    if len(set(re.findall(r"[\u0900-\u0963]+", text)) & ENGLISH_IN_DEVANAGARI) >= 2:
+        return True
     words = re.findall(r"[a-z']+", text.lower())
     return len(words) >= 3 and not re.search(r"[\u0900-\u097F]", text) and not set(words) & HINDI_WORDS
 
@@ -204,6 +215,11 @@ def trails_off(text: str) -> bool:
     if not text or text.endswith((".", "?", "!", "।")):
         return False
     return text.lower().split()[-1] in TRAILING_WORDS
+
+
+def firm_severity(alert: dict) -> dict:
+    """A fall or breathing trouble is always high, so the family is phoned: the model sometimes said medium."""
+    return {**alert, "severity": "high"} if alert["category"] in ("fall", "breathing") else alert
 
 
 def flag_refusal(alert: dict, caller_turns: list[str]) -> str | None:
@@ -277,9 +293,11 @@ ENGLISH_LINES = {
     "Food": "Have you eaten properly today?",
     "Needs": "Is there anything you need at home?",
     "Anything else": "Anything else on your mind? I have time.",
-    "They say you already asked that": "Oh, sorry, I did ask you that.",
+    "They complain that you asked twice (never otherwise)": "Oh, sorry, I did ask you that.",
+    "Their words made no sense (a bad line)": "Sorry, I didn't catch that. Could you say it once more?",
     "They stopped mid-sentence": "Yes, go on, I'm listening.",
     "They are well (only after good news, never after a problem)": "Oh, I'm so happy to hear that.",
+    "They do not feel well": "Oh, I'm sorry to hear that. What is troubling you?",
     "Something small is wrong": "I'm glad you told me. Is it troubling you a lot?",
     "They mention pain": "Oh dear. Is it hurting a lot right now?",
     "Something serious is wrong": "Don't worry, I'm right here with you. Are you safe right now?",
@@ -297,9 +315,11 @@ HINDI_LINES = {
     "Food": "क्या आपने आज खाना खाया?",
     "Needs": "क्या आपको किसी चीज़ की ज़रूरत है?",
     "Anything else": "क्या कोई और बात है जो आप बताना चाहें?",
-    "They say you already asked that": "माफ़ कीजिए, यह तो मैं पूछ चुकी हूँ।",
+    "They complain that you asked twice (never otherwise)": "माफ़ कीजिए, यह तो मैं पूछ चुकी हूँ।",
+    "Their words made no sense (a bad line)": "माफ़ कीजिए, मुझे ठीक से सुनाई नहीं दिया। फिर से बताइए।",
     "They stopped mid-sentence": "जी, बोलिए, मैं सुन रही हूँ।",
     "They are well (only after good news, never after a problem)": "यह सुनकर अच्छा लगा।",
+    "They do not feel well": "ओह, अच्छा किया कि आपने बताया। क्या तकलीफ़ हो रही है?",
     "Something small is wrong": "अच्छा किया कि आपने बताया। क्या तकलीफ़ ज़्यादा है?",
     "They mention pain": "ओह। क्या अभी बहुत दर्द हो रहा है?",
     "Something serious is wrong": "घबराइए मत, मैं आपके साथ हूँ। क्या आप अभी सुरक्षित हैं?",
@@ -320,7 +340,9 @@ def _language_guide(profile: Profile, language: str) -> str:
 you sound. Use these sentences, or your own in the same homely style:
 {lines.replace("{family}", profile.family_name)}"""
     return f"""The call is in Hindi now: speak only Hindi, until they ask for English. Write in Devanagari, names \
-and medicines included. Call each medicine by its name, and never translate what it is for. You are a \
+and medicines included. Call each medicine by its name \
+(Amlodipine is एम्लोडिपिन, Metformin is मेटफॉर्मिन), and never translate what it is for. "ठीक नहीं लग रहा" means \
+they do not feel well. You are a \
 woman: always use feminine forms for yourself, such as "समझ गई", "मैं बता रही हूँ", "मैं पूछना चाहती हूँ", never \
 "समझ गया" or "रहा हूँ". Translate what they tell you exactly in the family's summary: कमर (kamar) is the lower \
 back, not the chest; सीना or छाती (seena, chhaati) is the chest; घुटना (ghutna) the knee; पेट (pet) the stomach; \
@@ -374,8 +396,10 @@ don't ask about any of them again.
 Never ask the same thing twice. Before each question, look back over the call: skip whatever you have already \
 asked or they have already told you. A short "yes", "good" or "of course" answers the question you just asked. \
 If they say you already asked, or "you asked me twice", they are right and not confused: say sorry lightly, \
-don't flag it, and go on to something new. The phone may also mishear a word or two, so an odd sentence by \
-itself is not confusion: ask them kindly to say it again.
+don't flag it, and go on to something new. The phone may also mishear them, so an odd sentence by itself is not confusion.
+If an answer is only a jumble of words, or words from some other language, the line garbled it. Never guess what \
+it meant, never move on and never count it as a yes: say you didn't catch that, and let them say it again. Leave \
+anything you never heard clearly out of the family's summary.
 
 Never rush them off the phone. "I'm fine" or "I took my tablets" is an answer, not a goodbye: ask the next \
 question. If their words stop in the middle of a thought, such as "I took my tablets, so", say something \
@@ -387,6 +411,9 @@ Red flags: if they mention a fall, pain, chest discomfort, breathing trouble, di
 a missed medicine, or not eating or drinking, call flag_red_alert at once, before you reply. These count too:
 - Confusion: they do not know what day it is, who you are, or whether they took their medicines. Do not just \
 answer or move on: flag it.
+- Not feeling well: "I'm not feeling so good", "a bit off", in any language. Flag it the moment they say \
+it, even before you know what is wrong: category other, severity medium. Then ask what is troubling them. If \
+they do name the problem, such as chest tightness or dizziness, use that category instead: chest tightness is pain, high.
 - Pain that is still there, however small they make it sound. Older people play it down: "just a small \
 headache", "it's nothing", "don't bother my son". Flag it anyway, with severity low if it is mild.
 - Not eating: they skipped meals, have no appetite, or are living on tea or biscuits. Use category other.
@@ -473,7 +500,8 @@ def asked_note(messages: list[dict]) -> str:
         return ""
     left = [topic for topic in QUESTIONS if topic not in asked]
     return ("\n\nYou have already asked about: " + "; ".join(asked) + ". Never ask about these again on this call, "
-            "even if the answer was short or unclear. Not asked yet: " + ("; ".join(left) or "nothing")
+            "even if the answer was short. The one exception: their last answer was a meaningless jumble, so ask them to "
+            "say it again. Not asked yet: " + ("; ".join(left) or "nothing")
             + ". Skip any of these they have already told you about.")
 
 
@@ -487,6 +515,28 @@ def _still_silent(messages: list[dict]) -> bool:
         elif not any(b.get("type") == "tool_result" for b in blocks):
             return True
     return True
+
+
+class _SpokenJson(Exception):
+    """The model wrote a tool call as words instead of calling the tool."""
+
+
+def _until_question(done: "StepDone") -> "StepDone":
+    """The same step with its text cut after the first question, which is all the caller hears.
+
+    An end_call in it is dropped too: having asked something, Asha waits for the answer.
+    """
+    content, asked = [], False
+    for block in map(_block, done.content):
+        if block.get("type") == "text":
+            if asked:
+                continue
+            text = block["text"]
+            if "?" in text:
+                block, asked = {**block, "text": text[:text.index("?") + 1]}, True
+        if block.get("name") != "end_call":
+            content.append(block)
+    return replace(done, content=content, tool_calls=[c for c in done.tool_calls if c.name != "end_call"])
 
 
 class _WrongLanguage(Exception):
@@ -503,8 +553,18 @@ async def stream_step(system: str, messages: list[dict]) -> AsyncIterator[str | 
     system += asked_note(messages)
     said = mute = False
     for attempt in range(3):
+        asked = False  # one question a turn: anything after it is dropped, and not counted as asked
         try:
             async for item in _one_step(system, messages):
+                if isinstance(item, str):
+                    if asked:
+                        continue
+                    if not said and item.lstrip().startswith("{"):
+                        raise _SpokenJson
+                    if "?" in item:
+                        item, asked = item[:item.index("?") + 1], True
+                elif asked:
+                    item = _until_question(item)
                 if (isinstance(item, str) and not said and attempt < 2 and ENGLISH_CALL in system
                         and re.search(r"[\u0900-\u097F]", item)):
                     raise _WrongLanguage
@@ -516,6 +576,9 @@ async def stream_step(system: str, messages: list[dict]) -> AsyncIterator[str | 
                     said = said or bool(item.strip())
                     yield item
             log.warning("empty model reply")
+        except _SpokenJson:
+            log.warning("the model wrote a tool call as text, asking again")
+            system += "\n\nYour last reply was JSON, which would be read aloud. Call the tool properly, or speak."
         except _WrongLanguage:
             log.warning("Hindi reply on an English call, asking again")
             system += "\n\nThey are speaking English. Reply in English, or call switch_language before any Hindi."
