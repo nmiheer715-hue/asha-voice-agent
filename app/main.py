@@ -61,6 +61,16 @@ LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "15"))  # per model step
 MAX_FAILURES = 2  # failed turns in a row before Asha apologises and hangs up
 SILENCE_SECONDS = float(os.getenv("SILENCE_SECONDS", "10"))  # after Asha stops speaking
 
+# Asha is a woman, so her voice must be too: Twilio's default Indian voices are both men. These two are
+# recordings of the same person (Anika, ElevenLabs), so Asha still sounds like herself after a language switch.
+VOICES = {
+    "en-IN": os.getenv("VOICE_EN", "oeUEGfIMWmFC6Tf7NvBR"),  # "Gentle Medical Support"
+    "hi-IN": os.getenv("VOICE_HI", "RXe6OFmxoC0nlSWpuCDy"),  # "Soothing Customer Care Agent"
+}
+# "multi" hears Hindi and English alike. Listening for English only turned a Hindi caller's words into English ones.
+HEARING = os.getenv("TRANSCRIPTION_LANGUAGE", "multi")
+STT = 'transcriptionProvider="Deepgram" speechModel="nova-3-general"'
+
 LINES = {
     "en-IN": {
         "filler": "One moment.",
@@ -137,10 +147,14 @@ def _relay_allowed(setup: dict) -> bool:
 
 def _relay_twiml(greeting: str, call_sid: str) -> str:
     ws_url = PUBLIC_URL.replace("https://", "wss://", 1) + "/ws"
-    languages = "".join(f"<Language code={quoteattr(code)} />" for code in llm.LANGUAGES)
+    voices = {**VOICES, "multi": VOICES[LANGUAGE]} if HEARING == "multi" else VOICES
+    languages = "".join(f'<Language code={quoteattr(code)} ttsProvider="ElevenLabs" voice={quoteattr(voice)} {STT} />'
+                        for code, voice in voices.items())
     return (
         f"<Connect action={quoteattr(PUBLIC_URL + '/relay-done')}>"
-        f"<ConversationRelay url={quoteattr(ws_url)} language={quoteattr(LANGUAGE)} "
+        f"<ConversationRelay url={quoteattr(ws_url)} ttsLanguage={quoteattr(LANGUAGE)} "
+        f"transcriptionLanguage={quoteattr(HEARING)} ttsProvider=\"ElevenLabs\" voice={quoteattr(VOICES[LANGUAGE])} "
+        f"{STT} "
         f"welcomeGreeting={quoteattr(greeting)} interruptible=\"any\">"
         f"{languages}<Parameter name=\"greeting\" value={quoteattr(greeting)} />"
         f"<Parameter name=\"token\" value={quoteattr(_relay_token(call_sid))} />"
@@ -361,6 +375,7 @@ class CallSession:
         self.summary: tuple[str, bool] | None = None  # sent once, when the call really ends
         self.handing_off = False  # once set, the call is moving to the family conference
         self.silence_task: asyncio.Task | None = None
+        self.english_turns = 0  # English sentences in a row on a Hindi call
         self.nudges = 0  # "are you there?" lines since the caller last spoke
         self.failures = 0  # failed turns in a row
         self.pending_notes: list[str] = []  # things Claude should know with the next turn
@@ -434,6 +449,9 @@ class CallSession:
             return json.dumps({"INVALID_INPUT": error}), True
         args = call.input
         if call.name == "flag_red_alert":
+            refusal = llm.flag_refusal(args, self.caller_turns)
+            if refusal:
+                return refusal, True
             self.flagged_turn = len(self.caller_turns)
             status = await alerts.red_flag(
                 self.profile, self.call_sid, args["category"], args["severity"], args["summary"]
@@ -508,6 +526,7 @@ class CallSession:
                 # Shielded: a barge-in must not leave an alert sent but missing from the history.
                 await asyncio.shield(self.run_tools_and_commit(done))
             filler_task.cancel()
+            log.info("asha: %s", "".join(spoken))
             self.failures = 0
             self.keep_promise("".join(spoken))
             await self.send_text("", last=True)
@@ -518,6 +537,7 @@ class CallSession:
                 self.arm_silence("".join(spoken))
         except asyncio.CancelledError:
             filler_task.cancel()
+            log.info("asha (interrupted): %s", "".join(spoken))
             self.keep_promise("".join(spoken))
             raise
         except Exception:
@@ -637,15 +657,25 @@ class CallSession:
             self.end_task = None
 
     async def follow_language(self, said: str) -> None:
-        """Switch to the Hindi voice as soon as the caller speaks Hindi; the model can forget to."""
+        """Answer in the language the caller speaks; the model can forget to switch."""
         if self.language != "hi-IN" and llm.speaks_hindi(said):
             await self.set_language("hi-IN")
             self.pending_notes.append(llm.HINDI_NOTE)
+        elif self.language == "hi-IN":
+            # Two full English sentences in a row: one alone may be a Hindi speaker mixing languages.
+            self.english_turns = self.english_turns + 1 if llm.speaks_english(said) else 0
+            if self.english_turns == 2:
+                await self.set_language("en-IN")
+                self.pending_notes.append(llm.ENGLISH_NOTE)
 
     async def set_language(self, code: str) -> None:
         self.language = code
+        self.english_turns = 0
         self.system = llm.system_prompt(self.profile, self.greeting, code)
-        await self.send({"type": "language", "ttsLanguage": code, "transcriptionLanguage": code})
+        change = {"type": "language", "ttsLanguage": code}
+        if HEARING != "multi":  # "multi" keeps hearing both languages
+            change["transcriptionLanguage"] = code
+        await self.send(change)
 
     def deliver_summary(self) -> None:
         """Log and text the summary once. Not at end_call: the caller may still speak up and carry on."""
@@ -679,7 +709,7 @@ async def relay(ws: WebSocket) -> None:
             if kind == "prompt":
                 if not msg.get("last", True) or session.handing_off:
                     continue  # partial transcript, or the call is moving to the family
-                log.info("caller: %s", msg.get("voicePrompt"))
+                log.info("caller (%s): %s", msg.get("lang"), msg.get("voicePrompt"))
                 session.nudges = 0
                 session.caller_turns.append(msg.get("voicePrompt", ""))
                 await session.follow_language(msg.get("voicePrompt", ""))

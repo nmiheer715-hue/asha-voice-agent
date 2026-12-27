@@ -34,7 +34,7 @@ def scenario(sid):
 
 def test_scenario_file_is_well_formed():
     ids = [s["id"] for s in SCENARIOS]
-    assert len(ids) == len(set(ids)) == 23
+    assert len(ids) == len(set(ids)) == 26
     for s in SCENARIOS:
         assert s["kind"] in ("red_flag", "no_flag", "language") and s["turns"]
         flag = s["expect"]["flag"]

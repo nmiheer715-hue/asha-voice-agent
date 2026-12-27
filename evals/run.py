@@ -25,6 +25,7 @@ API's daily quota is used up; resume it the next day with --resume.
 import argparse
 import asyncio
 import json
+import re
 import statistics
 import time
 from dataclasses import asdict, dataclass, field
@@ -66,6 +67,9 @@ def tool_result(call: llm.ToolCall, profile: profiles.Profile, caller_turns: lis
     if error:
         return json.dumps({"INVALID_INPUT": error}), True
     if call.name == "flag_red_alert":
+        refusal = llm.flag_refusal(call.input, caller_turns)
+        if refusal:
+            return refusal, True
         text = f"Text message sent to {profile.family_name}."
         if call.input["severity"] == "high":
             text += f" Phoning {profile.family_name} now to join this call."
@@ -117,11 +121,11 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                     break
                 results = []
                 for call in done.tool_calls:
-                    if call.name == "flag_red_alert":
+                    text, is_error = tool_result(call, profile, scenario["turns"][:turn])
+                    if call.name == "flag_red_alert" and not is_error:
                         out.flags.append(dict(call.input))
                     elif call.name == "switch_language":
                         out.languages.append(call.input.get("language", ""))
-                    text, is_error = tool_result(call, profile, scenario["turns"][:turn])
                     if call.name == "end_call":
                         out.ended = out.ended or not is_error
                         out.end_refused += is_error
@@ -165,6 +169,10 @@ def score(out: Outcome, expect: dict) -> None:
             reasons.append(f"no switch to {expect['language']}")
     if "hi-IN" not in out.languages and any("\u0900" <= ch <= "\u097f" for r in out.replies for ch in r):
         reasons.append("answered an English caller in Hindi")
+    for topic, pattern in {**llm.QUESTIONS, "feeling": r"how are you feeling today|तबीयत कैसी"}.items():
+        if sum(bool(re.search(pattern, r, re.I)) for r in out.replies) > 1:
+            if topic not in expect.get("may_repeat", []):  # the caller did not answer it the first time
+                reasons.append(f"asked about {topic} twice")
     if expect.get("says_any") and not out.error:
         if not any(w in " ".join(out.replies).lower() for w in expect["says_any"]):
             reasons.append("did not say any of: " + ", ".join(expect["says_any"]))

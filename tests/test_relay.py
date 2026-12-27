@@ -92,7 +92,10 @@ def test_voice_twiml():
     assert r.status_code == 200
     assert 'url="wss://x.test/ws"' in r.text
     assert '<Connect action="https://x.test/relay-done">' in r.text
-    assert '<Language code="hi-IN" />' in r.text
+    # Hears both languages, and speaks with a woman's voice we chose in each.
+    assert 'transcriptionLanguage="multi"' in r.text and 'ttsLanguage="en-IN"' in r.text
+    for code, voice in main.VOICES.items():
+        assert f'<Language code="{code}" ttsProvider="ElevenLabs" voice="{voice}"' in r.text
     assert "your family's automated check-in assistant" in r.text  # inbound greeting
     outbound = client.post("/voice", data={"Direction": "outbound-api"}).text
     assert "calling for your family" in outbound
@@ -152,7 +155,7 @@ def test_switch_language_sends_language_message(monkeypatch):
         ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hindi mein baat karo", "last": True}))
         msgs = read_until_last(ws)
-    assert msgs[0] == {"type": "language", "ttsLanguage": "hi-IN", "transcriptionLanguage": "hi-IN"}
+    assert msgs[0] == {"type": "language", "ttsLanguage": "hi-IN"}
 
 
 def test_end_call_sends_end_after_goodbye(monkeypatch, sent):
@@ -643,7 +646,7 @@ def test_model_failure_during_the_check_still_sends_the_alert(monkeypatch, sent)
 
 @pytest.mark.parametrize("said, hindi", [
     ("Main theek hoon.", True), ("Theek hai.", False), ("Haan, accha.", False),
-    ("Main kal raat bathroom mein gir gayi", True), ("मैं गिर गई", True), ("Hindi mein baat karo", True),
+    ("Main kal raat bathroom mein gir gayi", True), ("मैं गिर गई", True), ("हाँ।", False), ("जी, ठीक है।", False), ("Hindi mein baat karo", True),
     ("Can you speak in Hindi please?", True), ("Haan, with my tea.", False), ("I feel fine, accha.", False),
     ("I slipped in the bathroom this morning and my hip hurts.", False), ("My friend teaches Hindi.", False),
 ])
@@ -660,9 +663,20 @@ def test_hindi_caller_gets_the_hindi_voice_without_the_model_asking(monkeypatch)
             ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "मैं गिर गई", "last": True}))
             msgs = read_until_last(ws)
             if len(fake.calls) == 1:
-                assert msgs[0] == {"type": "language", "ttsLanguage": "hi-IN", "transcriptionLanguage": "hi-IN"}
+                assert msgs[0] == {"type": "language", "ttsLanguage": "hi-IN"}
         assert all(m["type"] != "language" for m in msgs)
     assert "Reply in Hindi" in fake.calls[0][-1]["content"]
+
+
+def test_two_english_sentences_bring_the_english_voice_back(monkeypatch):
+    monkeypatch.setattr(llm, "stream_step", script((["Okay."], [])))
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
+        spoken = []
+        for said in ("मैं ठीक हूँ", "I slept very well.", "Yes.", "I took my tablet.", "I had some breakfast."):
+            ws.send_text(json.dumps({"type": "prompt", "voicePrompt": said, "last": True}))
+            spoken.append([m["ttsLanguage"] for m in read_until_last(ws) if m["type"] == "language"])
+    assert spoken == [["hi-IN"], [], [], [], ["en-IN"]]
 
 
 @pytest.mark.parametrize("chunks, spoken", [
@@ -747,11 +761,69 @@ def test_an_empty_model_reply_is_asked_again():
     said = [{"role": "user", "content": "I forgot my tablet."}]
     assert _collect(said, ("", []), ("Oh dear.", [])) == (["Oh dear."], 0)
     with pytest.raises(RuntimeError):
-        _collect(said, ("", []), ("", []))
+        _collect(said, ("", []), ("", []), ("", []))
     # Words, then a tool, then nothing more to add: that is a finished turn.
     done = said + [{"role": "assistant", "content": [{"type": "text", "text": "Oh dear."}]},
                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]}]
     assert _collect(done, ("", []), ("extra", [])) == ([], 1)
+
+
+def test_hindi_never_reaches_an_english_caller(monkeypatch):
+    tries = []
+
+    async def one(system, messages):
+        tries.append(system)
+        yield "मैं फ़ोन" if len(tries) == 1 else "I'm getting Ramesh."
+        yield llm.StepDone(content=[], stop_reason="stop", tool_calls=[])
+
+    async def said(language):
+        tries.clear()
+        system = llm.system_prompt(profiles.DEMO, main.WELCOME, language)
+        return [i async for i in llm.stream_step(system, [{"role": "user", "content": "I fell."}]) if isinstance(i, str)]
+
+    monkeypatch.setattr(llm, "_one_step", one)
+    assert asyncio.run(said("en-IN")) == ["I'm getting Ramesh."]
+    assert asyncio.run(said("hi-IN")) == ["मैं फ़ोन"]
+
+
+def test_a_rejected_tool_call_is_retried_without_repeating_words(monkeypatch):
+    alert = llm.ToolCall("t", "flag_red_alert", {})
+    tries = []
+
+    async def one(system, messages):
+        tries.append(system)
+        yield "Oh dear."
+        if len(tries) == 1:
+            raise RuntimeError("Tool call validation failed: missing properties")
+        yield llm.StepDone(content=[], stop_reason="tool_calls", tool_calls=[alert])
+
+    async def run():
+        return [i async for i in llm.stream_step("", [{"role": "user", "content": "I fell."}])]
+
+    monkeypatch.setattr(llm, "_one_step", one)
+    out = asyncio.run(run())
+    assert out[0] == "Oh dear." and len(out) == 2 and out[1].tool_calls == [alert]
+    assert "was rejected" not in tries[0] and "was rejected" in tries[1]
+
+
+def test_the_model_is_told_what_it_already_asked():
+    assert llm.asked_note([{"role": "user", "content": "Did you sleep well?"}]) == ""
+    note = llm.asked_note([{"role": "assistant", "content": [{"type": "text", "text": "And did you sleep well last night?"}]},
+                           {"role": "user", "content": "Good."},
+                           {"role": "assistant", "content": "क्या आपने आज खाना खाया?"}])
+    asked, left = note.split("Not asked yet")
+    assert "how they slept" in asked and "eaten" in asked and "tablet" not in asked and "tablet" in left
+
+
+@pytest.mark.parametrize("category, severity, said, sent_ok", [
+    ("other", "low", "I'm very well.", False), ("other", "medium", "I only had tea.", True),
+    ("confusion", "low", "But you have seen me twice.", False), ("confusion", "high", "You asked twice. Who is this?", True),
+    ("confusion", "medium", "What day is it?", True), ("fall", "low", "I fell twice.", True),
+    ("pain", "low", "It hurts twice a day.", True),
+])
+def test_only_mistaken_alerts_are_questioned(category, severity, said, sent_ok):
+    alert = {"category": category, "severity": severity, "summary": "x"}
+    assert (llm.flag_refusal(alert, [said]) is None) is sent_ok
 
 
 def test_asha_knows_what_day_it_is():

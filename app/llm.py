@@ -29,6 +29,8 @@ else:
     EFFORT = os.getenv("CLAUDE_EFFORT", "low")
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
+# Low: at the usual 1.0 the open model now and then garbled a goodbye or alerted the family about good news.
+TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "1" if PROVIDER == "gemini" else "0.3"))
 INDIA = timezone(timedelta(hours=5, minutes=30))  # the elders live in India
 
 CATEGORIES = ["fall", "pain", "dizziness", "confusion", "missed_medicine", "breathing", "other"]
@@ -105,9 +107,9 @@ TOOLS = [
                 "reason": {
                     "type": "string",
                     "enum": list(END_REASONS),
-                    "description": "caller_said_goodbye: they said bye or that there is nothing else. "
-                    "caller_wants_to_stop: they asked to stop or are busy. check_in_complete: every step "
-                    "of the check-in is done. someone_else_answered: the person is not available.",
+                    "description": 'Why the call can end. Use "caller_said_goodbye" if they said bye or that there is '
+                    'nothing else, "caller_wants_to_stop" if they asked to stop or are busy, "check_in_complete" if '
+                    'every step is done, "someone_else_answered" if the person is not available.',
                 },
             },
             "required": ["summary", "medicines_taken", "reason"],
@@ -122,12 +124,15 @@ HINDI_WORDS = {"hai", "hain", "hoon", "nahi", "nahin", "mujhe", "mera", "meri", 
                "achha", "dawai", "dawa", "goli", "bhool", "dard", "bahut", "baat", "karo", "kijiye", "haan",
                "abhi", "khana", "khaya", "liya", "lee", "ko", "ki", "ka", "se", "bhi", "aur", "toh", "ho", "raha", "rahi"}
 HINDI_FILLERS = {"haan", "accha", "achha", "theek", "thik", "hai", "ho"}  # also said in English calls
+HINDI_FILLERS_DEVANAGARI = {"हाँ", "हां", "हा", "जी", "अच्छा", "ठीक", "है", "ओके"}
+ENGLISH_NOTE = "[System note: the caller is speaking English, so your voice is now English. Reply in English.]"
 HINDI_NOTE = "[System note: the caller is speaking Hindi, so your voice is now Hindi. Reply in Hindi.]"
 
 
 def speaks_hindi(text: str) -> bool:
     """True if the caller is speaking (or asking for) Hindi, in Devanagari or Roman letters."""
-    if re.search(r"[\u0900-\u097F]", text):
+    devanagari = re.findall(r"[\u0900-\u0963\u0966-\u097F]+", text)
+    if set(devanagari) - HINDI_FILLERS_DEVANAGARI:
         return True
     words = re.findall(r"[a-z]+", text.lower())
     hindi = [w for w in words if w in HINDI_WORDS]
@@ -139,6 +144,12 @@ def speaks_hindi(text: str) -> bool:
         return True
     return bool(
         re.search(r"\bhindi (?:me|mein|main|please)\b|\b(?:speak|talk|switch|say it)\b.{0,12}\bhindi\b", text, re.I))
+
+
+def speaks_english(text: str) -> bool:
+    """True for a full English sentence, with no Hindi in it."""
+    words = re.findall(r"[a-z']+", text.lower())
+    return len(words) >= 3 and not re.search(r"[\u0900-\u097F]", text) and not set(words) & HINDI_WORDS
 
 
 class SpokenText:
@@ -170,7 +181,7 @@ class SpokenText:
 
     def _clean(self, chunk: str) -> str:
         out = ""
-        for ch in chunk.replace("*", ""):
+        for ch in chunk.replace("*", "").replace("…", ""):
             if self.held:
                 self.held += ch
                 if ch == self.PAIRS[self.held[0]]:
@@ -192,6 +203,20 @@ def trails_off(text: str) -> bool:
     if not text or text.endswith((".", "?", "!", "।")):
         return False
     return text.lower().split()[-1] in TRAILING_WORDS
+
+
+def flag_refusal(alert: dict, caller_turns: list[str]) -> str | None:
+    """Why an alert looks like a mistake, or None. The model can always send it again, so no real alert is blocked."""
+    if alert["category"] == "other" and alert["severity"] == "low":
+        return ("NOT SENT: this does not look like a problem. If they are well, there is nothing to flag: carry on. "
+                "If something is wrong, send it again with severity medium or high.")
+    said = caller_turns[-1] if caller_turns else ""
+    if (alert["category"] == "confusion" and alert["severity"] != "high"
+            and re.search(r"\btwice\b|\btwo times\b|\balready (?:asked|told|said)\b|दो बार|do baar", said, re.I)):
+        return ("NOT SENT: they are saying you repeated yourself. That is not confusion: say sorry and ask something "
+                "new. Only if they do not know the day, who you are, or whether they took their medicines, send it "
+                "again with severity high.")
+    return None
 
 
 def end_call_refusal(reason: str, caller_turns: list[str]) -> str | None:
@@ -235,13 +260,14 @@ def validate_tool_input(name: str, args: Any) -> str | None:
 # How Asha sounds in English: like someone from home, not a form being read out.
 # A new language needs its own set with the same keys (see SPOKEN_LINES).
 ENGLISH_LINES = {
-    "Feeling": "So tell me, how are you feeling today?",
+    "Feeling (only if they have not told you yet)": "So tell me, how are you feeling today?",
     "Sleep": "And did you sleep well last night?",
     "Each medicine": "Did you have your <blood pressure> tablet this morning?",
     "Last night's medicine": "And your <sugar> tablet last night, did you have it?",
     "Food": "Have you eaten properly today?",
     "Needs": "Is there anything you need at home?",
     "Anything else": "Anything else on your mind? I have time.",
+    "They say you already asked that": "Oh, sorry, I did ask you that.",
     "They stopped mid-sentence": "Yes, go on, I'm listening.",
     "They are well (only after good news, never after a problem)": "Oh, I'm so happy to hear that.",
     "Something small is wrong": "I'm glad you told me. Is it troubling you a lot?",
@@ -254,13 +280,14 @@ ENGLISH_LINES = {
 # Checked Hindi for the standard questions; the model's own Hindi grammar slips. The wording avoids
 # "rahi/rahe hain" about the caller, so it suits a mother or a father.
 HINDI_LINES = {
-    "Feeling": "आज आपकी तबीयत कैसी है?",
+    "Feeling (only if they have not told you yet)": "आज आपकी तबीयत कैसी है?",
     "Sleep": "रात को आपको नींद कैसी आई?",
     "Each medicine": "क्या आपने आज <medicine> ली?",
     "Last night's medicine": "क्या आपने कल रात <medicine> ली थी?",
     "Food": "क्या आपने आज खाना खाया?",
     "Needs": "क्या आपको किसी चीज़ की ज़रूरत है?",
     "Anything else": "क्या कोई और बात है जो आप बताना चाहें?",
+    "They say you already asked that": "माफ़ कीजिए, यह तो मैं पूछ चुकी हूँ।",
     "They stopped mid-sentence": "जी, बोलिए, मैं सुन रही हूँ।",
     "They are well (only after good news, never after a problem)": "यह सुनकर अच्छा लगा।",
     "Something small is wrong": "अच्छा किया कि आपने बताया। क्या तकलीफ़ ज़्यादा है?",
@@ -271,6 +298,7 @@ HINDI_LINES = {
 }
 
 
+ENGLISH_CALL = "The call is in English now: speak only English"
 SPOKEN_LINES = {"en-IN": ENGLISH_LINES, "hi-IN": HINDI_LINES}
 
 
@@ -278,7 +306,7 @@ def _language_guide(profile: Profile, language: str) -> str:
     """Only the current language's sentences are shown: seeing the Hindi ones, the model used them on English callers."""
     lines = "\n".join(f"- {when}: {line}" for when, line in SPOKEN_LINES[language].items())
     if language != "hi-IN":
-        return f"""The call is in English now: speak only English, until they speak or ask for Hindi. This is how \
+        return f"""{ENGLISH_CALL}, until they speak or ask for Hindi. This is how \
 you sound. Use these sentences, or your own in the same homely style:
 {lines.replace("{family}", profile.family_name)}"""
     return f"""The call is in Hindi now: speak only Hindi, until they ask for English. Write in Devanagari, names \
@@ -324,13 +352,20 @@ If they ask who or what you are, say kindly that you are Asha, an automated assi
 {profile.family_name}.
 
 The check-in, in this order, but follow the person if they bring something up:
-1. How they are feeling today, and how they slept.
+1. How they slept. You already asked how they are feeling in your opening words: don't ask it again once they \
+have answered.
 2. Their medicines, one at a time. If they already said they took both or all of them, that is the answer: \
 don't ask about any of them again.
 {meds}
 3. Whether they have eaten, and anything they need.
 4. Ask if there is anything else they want to say, and wait for the answer.
 5. Only then call end_call. When it is accepted, say {profile.family_name} will hear how they're doing, and goodbye.
+
+Never ask the same thing twice. Before each question, look back over the call: skip whatever you have already \
+asked or they have already told you. A short "yes", "good" or "of course" answers the question you just asked. \
+If they say you already asked, or "you asked me twice", they are right and not confused: say sorry lightly, \
+don't flag it, and go on to something new. The phone may also mishear a word or two, so an odd sentence by \
+itself is not confusion: ask them kindly to say it again.
 
 Never rush them off the phone. "I'm fine" or "I took my tablets" is an answer, not a goodbye: ask the next \
 question. If their words stop in the middle of a thought, such as "I took my tablets, so", say something \
@@ -393,6 +428,29 @@ def client() -> anthropic.AsyncAnthropic:
     return _client
 
 
+# Check-in questions, in order, and how to spot them in what Asha said. Each is asked once per call.
+QUESTIONS = {
+    "how they slept": r"(?:did you|how did you) sleep[^.!]*\?|नींद[^।!]*\?",
+    "the morning tablet": r"(?:blood pressure|amlodipine)[^.!]*\?|(?:एम्लो|अम्लो)[^।!]*\?",
+    "last night's tablet": r"(?:sugar|metformin)[^.!]*\?|(?:मेटफ|मेटफ़)[^।!]*\?",
+    "whether they have eaten": r"\b(?:have you|did you) eat(?:en)?\b[^.!]*\?|खाना खाया",
+    "what they need": r"anything you need at home[^.!]*\?|चीज़ की ज़रूरत",
+}
+
+
+def asked_note(messages: list[dict]) -> str:
+    """Tells the model which check-in questions it has already asked: left to itself, it asks some twice."""
+    spoken = [b.get("text", "") for m in messages if m["role"] == "assistant"
+              for b in ([{"text": m["content"]}] if isinstance(m["content"], str) else map(_block, m["content"]))]
+    asked = [topic for topic, pattern in QUESTIONS.items() if any(re.search(pattern, s or "", re.I) for s in spoken)]
+    if not asked:
+        return ""
+    left = [topic for topic in QUESTIONS if topic not in asked]
+    return ("\n\nYou have already asked about: " + "; ".join(asked) + ". Never ask about these again on this call, "
+            "even if the answer was short or unclear. Not asked yet: " + ("; ".join(left) or "nothing")
+            + ". Skip any of these they have already told you about.")
+
+
 def _still_silent(messages: list[dict]) -> bool:
     """True if Asha has said nothing since the caller last spoke."""
     for message in reversed(messages):
@@ -405,24 +463,45 @@ def _still_silent(messages: list[dict]) -> bool:
     return True
 
 
+class _WrongLanguage(Exception):
+    """The model started a Hindi reply on an English call."""
+
+
 async def stream_step(system: str, messages: list[dict]) -> AsyncIterator[str | StepDone]:
     """Stream one model step: yields text chunks, then a StepDone.
 
     Now and then a model returns nothing at all: no words, no tool. The caller would hear silence and a
-    red flag would be lost, so ask once more; if it is empty again, raise, and the caller is asked to repeat.
+    red flag would be lost, so ask again; if it stays empty, raise, and the caller is asked to repeat. The same
+    goes for a badly formed tool call, and for a Hindi reply to an English caller.
     """
-    for _ in range(2):
-        said = False
-        async for item in _one_step(system, messages):
-            if isinstance(item, StepDone):
-                if said or item.tool_calls or item.stop_reason == "refusal" or not _still_silent(messages):
+    system += asked_note(messages)
+    said = mute = False
+    for attempt in range(3):
+        try:
+            async for item in _one_step(system, messages):
+                if (isinstance(item, str) and not said and attempt < 2 and ENGLISH_CALL in system
+                        and re.search(r"[\u0900-\u097F]", item)):
+                    raise _WrongLanguage
+                if isinstance(item, StepDone):
+                    if said or item.tool_calls or item.stop_reason == "refusal" or not _still_silent(messages):
+                        yield item
+                        return
+                elif not mute:
+                    said = said or bool(item.strip())
                     yield item
-                    return
-            else:
-                said = said or bool(item.strip())
-                yield item
-        log.warning("empty model reply")
-    raise RuntimeError("the model returned an empty reply twice")
+            log.warning("empty model reply")
+        except _WrongLanguage:
+            log.warning("Hindi reply on an English call, asking again")
+            system += "\n\nThey are speaking English. Reply in English, or call switch_language before any Hindi."
+        except Exception as exc:
+            # Groq rejects a badly formed tool call. Ask again, without repeating words already spoken.
+            if attempt == 2 or "tool call validation" not in str(exc).lower():
+                raise
+            log.warning("bad tool call from the model, asking again")
+            system += ("\n\nYour last tool call was rejected because its fields were wrong. Use exactly the fields "
+                       "in the tool's definition. For end_call: summary, medicines_taken and reason.")
+            mute = said
+    raise RuntimeError("the model kept returning an empty reply")
 
 
 async def _one_step(system: str, messages: list[dict]) -> AsyncIterator[str | StepDone]:
@@ -582,6 +661,7 @@ async def _gemini_step(system: str, messages: list[dict]) -> AsyncIterator[str |
         tools=OPENAI_TOOLS,
         reasoning_effort=EFFORT,
         stream=True,
+        temperature=TEMPERATURE,
     )
     text: list[str] = []
     partial: dict[int, dict] = {}  # tool calls arrive in pieces, keyed by index
