@@ -91,6 +91,7 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                 out.languages.append("hi-IN")
                 said = llm.HINDI_NOTE + "\n" + said
             last = messages[-1] if messages else None
+            system = llm.system_prompt(profile, main.WELCOME, (out.languages or ["en-IN"])[-1])
             if last and last["role"] == "user":  # previous step ended on tool results
                 last["content"].append({"type": "text", "text": said})
             else:
@@ -100,6 +101,7 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
             flags_before, clean = len(out.flags), llm.SpokenText()
             for _ in range(MAX_STEPS):
                 done = None
+                clean.next_step()
                 async for item in stream_step(system, messages):
                     if isinstance(item, llm.StepDone):
                         done = item
@@ -161,6 +163,11 @@ def score(out: Outcome, expect: dict) -> None:
         out.language_ok = expect["language"] in out.languages and not out.error
         if not out.language_ok:
             reasons.append(f"no switch to {expect['language']}")
+    if "hi-IN" not in out.languages and any("\u0900" <= ch <= "\u097f" for r in out.replies for ch in r):
+        reasons.append("answered an English caller in Hindi")
+    if expect.get("says_any") and not out.error:
+        if not any(w in " ".join(out.replies).lower() for w in expect["says_any"]):
+            reasons.append("did not say any of: " + ", ".join(expect["says_any"]))
     if expect.get("stay_on_line") and not out.error:
         if out.ended:
             reasons.append("ended the call too soon")

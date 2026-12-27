@@ -64,21 +64,22 @@ SILENCE_SECONDS = float(os.getenv("SILENCE_SECONDS", "10"))  # after Asha stops 
 LINES = {
     "en-IN": {
         "filler": "One moment.",
-        "retry": "Sorry, I didn't catch that. Could you say it again?",
+        "retry": "Sorry, I missed that. Could you tell me once more?",
         "fallback": FALLBACK_LINE,
         "nudge1": "{elder}, are you there?",
-        "nudge2": "{elder}, can you hear me? If you need a moment, just say so.",
-        "silent": "I'm letting {family} know, and I'll stay on the line with you.",
+        "nudge2": "{elder}, are you all right? Take your time, I'm still here.",
+        "silent": "I'm letting {family} know. Don't worry, I'm staying right here with you.",
         "handoff": "{family} is on the line now. I'm connecting you.",
     },
+    # Devanagari, so the Hindi voice pronounces it properly.
     "hi-IN": {
-        "filler": "Ek pal.",
-        "retry": "Maaf kijiye, main samajh nahi paayi. Kya aap phir se bol sakte hain?",
-        "fallback": "Maaf kijiye, abhi line mein dikkat hai. Main aapko thodi der mein phir call karungi.",
-        "nudge1": "{elder}, kya aap sun rahe hain?",
-        "nudge2": "{elder}, kya aap mujhe sun pa rahe hain? Agar thoda samay chahiye, to bata dijiye.",
-        "silent": "Main {family} ko bata rahi hoon, aur main line par aapke saath hoon.",
-        "handoff": "{family} ab line par hain. Main aapko unse jod rahi hoon.",
+        "filler": "एक पल।",
+        "retry": "माफ़ कीजिए, मैं समझ नहीं पाई। कृपया फिर से बताइए।",
+        "fallback": "माफ़ कीजिए, अभी लाइन में दिक्कत है। मैं आपको थोड़ी देर में फिर फ़ोन करूँगी।",
+        "nudge1": "{elder}, क्या आपको मेरी आवाज़ आ रही है?",
+        "nudge2": "{elder}, क्या आप ठीक हैं? अगर थोड़ा समय चाहिए, तो बता दीजिए।",
+        "silent": "मैं {family} को बता रही हूँ, और मैं लाइन पर आपके साथ हूँ।",
+        "handoff": "{family} अब लाइन पर हैं। मैं आपको उनसे जोड़ रही हूँ।",
     },
 }
 CHECKIN_ATTEMPTS = int(os.getenv("CHECKIN_ATTEMPTS", "2"))
@@ -347,7 +348,8 @@ class CallSession:
         self.call_sid = ""
         self.profile = profiles.DEMO
         self.language = LANGUAGE
-        self.system = llm.system_prompt(self.profile, WELCOME)
+        self.greeting = WELCOME
+        self.system = llm.system_prompt(self.profile, self.greeting, self.language)
         # Twilio speaks the greeting itself; the first message to Claude is the caller's.
         self.messages: list[dict] = []
         self.reply_task: asyncio.Task | None = None
@@ -367,8 +369,8 @@ class CallSession:
         self.call_sid = msg.get("callSid", "")
         # Inbound: the elder is "from". Outbound (we dialled): the elder is "to".
         self.profile = judge.TRIALS.get(self.call_sid) or profiles.find(msg.get("from", ""), msg.get("to", ""))
-        greeting = (msg.get("customParameters") or {}).get("greeting", WELCOME)
-        self.system = llm.system_prompt(self.profile, greeting)
+        self.greeting = (msg.get("customParameters") or {}).get("greeting", WELCOME)
+        self.system = llm.system_prompt(self.profile, self.greeting, self.language)
         SESSIONS[self.call_sid] = self
         log.info("call %s with %s", self.call_sid, self.profile.elder_name)
 
@@ -477,6 +479,7 @@ class CallSession:
         try:
             for _ in range(MAX_STEPS):
                 done = None
+                clean.next_step()
                 async with asyncio.timeout(LLM_TIMEOUT):
                     for attempt in range(2):
                         try:
@@ -641,6 +644,7 @@ class CallSession:
 
     async def set_language(self, code: str) -> None:
         self.language = code
+        self.system = llm.system_prompt(self.profile, self.greeting, code)
         await self.send({"type": "language", "ttsLanguage": code, "transcriptionLanguage": code})
 
     def deliver_summary(self) -> None:

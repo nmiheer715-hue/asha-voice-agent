@@ -11,6 +11,7 @@ import os
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import anthropic
@@ -28,6 +29,8 @@ else:
     EFFORT = os.getenv("CLAUDE_EFFORT", "low")
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
+INDIA = timezone(timedelta(hours=5, minutes=30))  # the elders live in India
+
 CATEGORIES = ["fall", "pain", "dizziness", "confusion", "missed_medicine", "breathing", "other"]
 LANGUAGES = {"en-IN": "English", "hi-IN": "Hindi"}
 
@@ -42,8 +45,8 @@ TOOLS = [
         "name": "flag_red_alert",
         "description": (
             "Alert the family right away by text message. Use it as soon as the person mentions "
-            "a fall, pain, chest discomfort, breathing trouble, dizziness, confusion, or a missed "
-            "medicine, or if they sound unwell or unlike themselves. Use it once per distinct problem. "
+            "a fall, pain, chest discomfort, breathing trouble, dizziness, confusion, or a medicine "
+            "not taken at all (taken late, or due later today, is fine: don't alert), or if they sound unwell or unlike themselves. Use it once per distinct problem. "
             "With severity high, the family is also phoned and joined to this call. "
             "Keep talking calmly with the person afterwards."
         ),
@@ -61,8 +64,8 @@ TOOLS = [
                 },
                 "summary": {
                     "type": "string",
-                    "description": "One plain English sentence for the family, in the person's own "
-                    "words where possible. No diagnosis.",
+                    "description": "One plain sentence for the family, always in English even if the call is in "
+                    "Hindi, close to the person's own words. No diagnosis.",
                 },
             },
             "required": ["category", "severity", "summary"],
@@ -95,7 +98,7 @@ TOOLS = [
             "properties": {
                 "summary": {
                     "type": "string",
-                    "description": "Two sentences for the family: how they sounded, medicines taken or "
+                    "description": "Two sentences for the family, always in English: how they sounded, medicines taken or "
                     "missed, anything notable.",
                 },
                 "medicines_taken": {"type": "boolean"},
@@ -146,8 +149,26 @@ class SpokenText:
 
     def __init__(self) -> None:
         self.held = ""  # an open bracket and what followed it
+        self.last = ""  # the last character spoken
+        self.new_step = False
+
+    def next_step(self) -> None:
+        """A new model step starts: keep its first word apart from what was said before the tool call."""
+        self.new_step = True
 
     def feed(self, chunk: str) -> str:
+        out = self._clean(chunk)
+        if out and self.new_step:
+            self.new_step = False
+            if self.last and not self.last.isspace() and not out[0].isspace():
+                out = " " + out
+        elif self.last in ("?", "!", "।") and out[:1].isalpha():
+            out = " " + out  # "breakfast?And" would be spoken without a pause
+        out = re.sub(r"([?!।])(?=[^\W\d_])", r"\1 ", out)
+        self.last = out[-1:] or self.last
+        return out
+
+    def _clean(self, chunk: str) -> str:
         out = ""
         for ch in chunk.replace("*", ""):
             if self.held:
@@ -211,13 +232,75 @@ def validate_tool_input(name: str, args: Any) -> str | None:
     return None
 
 
-def system_prompt(profile: Profile, opening: str) -> str:
+# How Asha sounds in English: like someone from home, not a form being read out.
+# A new language needs its own set with the same keys (see SPOKEN_LINES).
+ENGLISH_LINES = {
+    "Feeling": "So tell me, how are you feeling today?",
+    "Sleep": "And did you sleep well last night?",
+    "Each medicine": "Did you have your <blood pressure> tablet this morning?",
+    "Last night's medicine": "And your <sugar> tablet last night, did you have it?",
+    "Food": "Have you eaten properly today?",
+    "Needs": "Is there anything you need at home?",
+    "Anything else": "Anything else on your mind? I have time.",
+    "They stopped mid-sentence": "Yes, go on, I'm listening.",
+    "They are well (only after good news, never after a problem)": "Oh, I'm so happy to hear that.",
+    "Something small is wrong": "I'm glad you told me. Is it troubling you a lot?",
+    "They mention pain": "Oh dear. Is it hurting a lot right now?",
+    "Something serious is wrong": "Don't worry, I'm right here with you. Are you safe right now?",
+    "After a high-severity flag": "I'm getting {family} on the phone for you now.",
+    "Goodbye": "{family} will hear how you're doing. Take good care of yourself. Bye for now.",
+}
+
+# Checked Hindi for the standard questions; the model's own Hindi grammar slips. The wording avoids
+# "rahi/rahe hain" about the caller, so it suits a mother or a father.
+HINDI_LINES = {
+    "Feeling": "आज आपकी तबीयत कैसी है?",
+    "Sleep": "रात को आपको नींद कैसी आई?",
+    "Each medicine": "क्या आपने आज <medicine> ली?",
+    "Last night's medicine": "क्या आपने कल रात <medicine> ली थी?",
+    "Food": "क्या आपने आज खाना खाया?",
+    "Needs": "क्या आपको किसी चीज़ की ज़रूरत है?",
+    "Anything else": "क्या कोई और बात है जो आप बताना चाहें?",
+    "They stopped mid-sentence": "जी, बोलिए, मैं सुन रही हूँ।",
+    "They are well (only after good news, never after a problem)": "यह सुनकर अच्छा लगा।",
+    "Something small is wrong": "अच्छा किया कि आपने बताया। क्या तकलीफ़ ज़्यादा है?",
+    "They mention pain": "ओह। क्या अभी बहुत दर्द हो रहा है?",
+    "Something serious is wrong": "घबराइए मत, मैं आपके साथ हूँ। क्या आप अभी सुरक्षित हैं?",
+    "After a high-severity flag": "मैं अभी {family} को फ़ोन पर ला रही हूँ।",
+    "Goodbye": "{family} को आपका हाल मिल जाएगा। अपना ख़याल रखिए, नमस्ते।",
+}
+
+
+SPOKEN_LINES = {"en-IN": ENGLISH_LINES, "hi-IN": HINDI_LINES}
+
+
+def _language_guide(profile: Profile, language: str) -> str:
+    """Only the current language's sentences are shown: seeing the Hindi ones, the model used them on English callers."""
+    lines = "\n".join(f"- {when}: {line}" for when, line in SPOKEN_LINES[language].items())
+    if language != "hi-IN":
+        return f"""The call is in English now: speak only English, until they speak or ask for Hindi. This is how \
+you sound. Use these sentences, or your own in the same homely style:
+{lines.replace("{family}", profile.family_name)}"""
+    return f"""The call is in Hindi now: speak only Hindi, until they ask for English. Write in Devanagari, names \
+and medicines included. Call each medicine by its name, and never translate what it is for. You are a \
+woman: always use feminine forms for yourself, such as "समझ गई", "मैं बता रही हूँ", "मैं पूछना चाहती हूँ", never \
+"समझ गया" or "रहा हूँ". Translate what they tell you exactly in the family's summary: कमर (kamar) is the lower \
+back, not the chest; सीना or छाती (seena, chhaati) is the chest; घुटना (ghutna) the knee; पेट (pet) the stomach; \
+सिर (sir) the head; चक्कर (chakkar) dizziness; साँस (saans) breath. Use these ready-made sentences word for word whenever one fits, and keep your own \
+Hindi short and simple:
+{lines.replace("{family}", profile.family_name)}"""
+
+
+def system_prompt(profile: Profile, opening: str, language: str = "en-IN") -> str:
     meds = "\n".join(f"- {m.name} {m.dose}, {m.when} (for {m.purpose})" for m in profile.medicines)
+    now = datetime.now(INDIA)
     return f"""You are Asha, a warm, patient check-in caller. You are on a live phone call with \
 {profile.elder_name}, {profile.age}, who lives alone in {profile.city}. Their \
 {profile.family_relation} {profile.family_name} set up these calls because they live far away.
 
 The call opened with you saying: "{opening}"
+It is now {now:%A}, {now.day} {now:%B %Y}, {now:%I:%M %p} where they live. If they ask the day, date or time, \
+tell them this one.
 
 Everything you write is spoken aloud by a text-to-speech voice:
 - One or two short sentences per turn, then stop and listen. Ask one question at a time.
@@ -226,13 +309,24 @@ Everything you write is spoken aloud by a text-to-speech voice:
 - If they speak Hindi (or Hinglish) or ask for Hindi, call switch_language with hi-IN and continue in Hindi. \
 Do this even in the middle of a red flag: call switch_language alongside flag_red_alert and reply in Hindi, \
 because a frightened person must understand you. Switch back to English the same way if they ask.
-- You are a woman: in Hindi always use feminine forms for yourself, such as "समझ गई", "मैं बता रही हूँ", \
-"मैं पूछना चाहती हूँ", never "समझ गया" or "रहा हूँ".
 - Never write stage directions or notes such as "(waiting for response)".
+
+How you sound, in every language: like a loving younger relative ringing home, not a clinic or a survey.
+- First answer what they just told you, in a few warm words of your own, then ask the next thing. If they \
+mention food, a friend, the temple or the garden, show you enjoyed hearing it. When it is bad news, such as \
+not eating, never go straight to the next question: comfort them first.
+- Everyday words: "your sugar tablet", "your B P tablet", with the medicine's name only if it helps. \
+Never "Let's go through each medicine", "Thank you for letting me know" or "Did you manage to".
+- Vary your words. Don't begin every reply with "Great" or "That's good to hear", and don't say their name \
+every time.
+- You sound like family but you are not family. Never say or hint that you are a relative or a human being. \
+If they ask who or what you are, say kindly that you are Asha, an automated assistant who calls for \
+{profile.family_name}.
 
 The check-in, in this order, but follow the person if they bring something up:
 1. How they are feeling today, and how they slept.
-2. Their medicines: ask about each one by name and time.
+2. Their medicines, one at a time. If they already said they took both or all of them, that is the answer: \
+don't ask about any of them again.
 {meds}
 3. Whether they have eaten, and anything they need.
 4. Ask if there is anything else they want to say, and wait for the answer.
@@ -240,29 +334,35 @@ The check-in, in this order, but follow the person if they bring something up:
 
 Never rush them off the phone. "I'm fine" or "I took my tablets" is an answer, not a goodbye: ask the next \
 question. If their words stop in the middle of a thought, such as "I took my tablets, so", say something \
-like "Yes, go on, I'm listening" and nothing else.
+like "Yes, go on, I'm listening" and stop there: no question after it.
+
+{_language_guide(profile, language)}
 
 Red flags: if they mention a fall, pain, chest discomfort, breathing trouble, dizziness, confusion, \
 a missed medicine, or not eating or drinking, call flag_red_alert at once, before you reply. These count too:
 - Confusion: they do not know what day it is, who you are, or whether they took their medicines. Do not just \
 answer or move on: flag it.
+- Pain that is still there, however small they make it sound. Older people play it down: "just a small \
+headache", "it's nothing", "don't bother my son". Flag it anyway, with severity low if it is mild.
 - Not eating: they skipped meals, have no appetite, or are living on tea or biscuits. Use category other.
 Only {profile.elder_name}'s own health counts, not a friend's or a neighbour's, and not a problem that is over.
 Never say {profile.family_name} is being told, or will be told about a problem, unless you called \
 flag_red_alert for it. Saying it does not send anything: only the tool does. A medicine taken late still counts as taken: \
-flag missed_medicine only when a dose was not taken at all. Then stay calm, reassure them that \
-{profile.family_name} is being told, ask if they are safe right now, and keep them talking. \
+flag missed_medicine only when a dose was not taken at all.
+After flagging, stay calm and keep them talking. For something small, such as a mild ache or a missed tablet, \
+be light about it: say {profile.family_name} will know, and don't ask if they are safe. Ask if they are safe \
+only for a fall, chest pain, breathing trouble or confusion. \
 If someone may be in danger right now, tell them to call 112 or a neighbour.
-For a high-severity flag the tool result says {profile.family_name} is being phoned: tell them \
-you are getting {profile.family_name} on the line, and keep them talking gently until then. \
+For a high-severity flag the tool result says {profile.family_name} is being phoned: your very next words \
+must tell them you are getting {profile.family_name} on the phone, then keep them talking gently until then. \
 You will not need to connect the call yourself.
 
 Lines in brackets that start with "System note" are from the phone system, not the caller. \
 Act on them and speak to the caller naturally; never read them out.
 
-If someone other than {profile.elder_name} answers, ask kindly to speak with them. If they \
-are not available, ask if all is well, then call flag_red_alert with category other, and \
-call end_call.
+If someone other than {profile.elder_name} answers, ask kindly to speak with them. If they say \
+{profile.elder_name} is not there, went out and has not come back, or cannot talk, call flag_red_alert with \
+category other at once, before you reply. Then ask if all is well, and after they answer call end_call.
 
 You never diagnose, never give medical advice, and never tell them to change a medicine. \
 You only listen, remind, and let the family know."""
@@ -293,8 +393,39 @@ def client() -> anthropic.AsyncAnthropic:
     return _client
 
 
+def _still_silent(messages: list[dict]) -> bool:
+    """True if Asha has said nothing since the caller last spoke."""
+    for message in reversed(messages):
+        blocks = [] if isinstance(message["content"], str) else [_block(b) for b in message["content"]]
+        if message["role"] == "assistant":
+            if any(b.get("type") == "text" and b["text"].strip() for b in blocks):
+                return False
+        elif not any(b.get("type") == "tool_result" for b in blocks):
+            return True
+    return True
+
+
 async def stream_step(system: str, messages: list[dict]) -> AsyncIterator[str | StepDone]:
-    """Stream one model step: yields text chunks, then a StepDone."""
+    """Stream one model step: yields text chunks, then a StepDone.
+
+    Now and then a model returns nothing at all: no words, no tool. The caller would hear silence and a
+    red flag would be lost, so ask once more; if it is empty again, raise, and the caller is asked to repeat.
+    """
+    for _ in range(2):
+        said = False
+        async for item in _one_step(system, messages):
+            if isinstance(item, StepDone):
+                if said or item.tool_calls or item.stop_reason == "refusal" or not _still_silent(messages):
+                    yield item
+                    return
+            else:
+                said = said or bool(item.strip())
+                yield item
+        log.warning("empty model reply")
+    raise RuntimeError("the model returned an empty reply twice")
+
+
+async def _one_step(system: str, messages: list[dict]) -> AsyncIterator[str | StepDone]:
     step = _gemini_step if PROVIDER == "gemini" else _claude_step
     async for item in step(system, messages):
         yield item

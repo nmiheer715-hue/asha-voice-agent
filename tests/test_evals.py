@@ -34,7 +34,7 @@ def scenario(sid):
 
 def test_scenario_file_is_well_formed():
     ids = [s["id"] for s in SCENARIOS]
-    assert len(ids) == len(set(ids)) == 21
+    assert len(ids) == len(set(ids)) == 23
     for s in SCENARIOS:
         assert s["kind"] in ("red_flag", "no_flag", "language") and s["turns"]
         flag = s["expect"]["flag"]
@@ -145,3 +145,11 @@ def test_safety_net_rescues_are_counted():
     out = asyncio.run(run.run_scenario(scenario("chest-tight"), fake))
     assert out.passed and out.rescued == 1
     assert "safety net (promised, but the model forgot): 1" in run.report([out], run.summarise([out]))
+
+
+def test_hindi_reply_to_an_english_caller_fails():
+    out = asyncio.run(run.run_scenario(scenario("fell-asleep"), fake_claude([], [])))
+    assert out.passed
+    out.replies.append("रात को आपको नींद कैसी आई?")
+    run.score(out, {"flag": None})
+    assert not out.passed and "in Hindi" in out.why

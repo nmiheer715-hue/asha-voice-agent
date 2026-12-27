@@ -448,8 +448,8 @@ def test_silence_nudges_then_escalates(monkeypatch, sent, with_family):
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Sorry, I was away", "last": True}))
         read_until_last(ws)
     assert lines == ["Kamala ji, are you there?",
-                     "Kamala ji, can you hear me? If you need a moment, just say so.",
-                     "I'm letting Ramesh know, and I'll stay on the line with you."]
+                     "Kamala ji, are you all right? Take your time, I'm still here.",
+                     "I'm letting Ramesh know. Don't worry, I'm staying right here with you."]
     assert sent["calls"][0][0] == FAMILY  # silence counts as a high red flag
     assert "stopped responding" in sent["sms"][0][1]
     told = fake.calls[1][-1]["content"]
@@ -686,3 +686,93 @@ def test_stage_direction_never_reaches_twilio(monkeypatch):
         ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Hello", "last": True}))
         assert "".join(m["token"] for m in read_until_last(ws)).strip() == "Did you eat?"
+
+
+def test_hindi_lines_are_in_the_prompt_and_in_devanagari():
+    prompt = llm.system_prompt(profiles.DEMO, main.WELCOME, "hi-IN")
+    assert "रात को आपको नींद कैसी आई?" in prompt and "मैं अभी Ramesh को फ़ोन पर ला रही हूँ।" in prompt
+    assert "{family}" not in prompt
+    for line in main.LINES["hi-IN"].values():
+        said = line.format(elder="", family="")
+        assert not any(c.isascii() and c.isalpha() for c in said), line
+    assert main.LINES["hi-IN"].keys() == main.LINES["en-IN"].keys()
+
+
+def test_hindi_goodbye_is_not_mistaken_for_an_alert_promise():
+    assert not llm.promises_alert(llm.HINDI_LINES["Goodbye"].format(family="Ramesh"), profiles.DEMO)
+
+
+def test_every_language_has_the_same_warm_lines_and_only_its_own_are_shown():
+    assert set(llm.SPOKEN_LINES) == set(llm.LANGUAGES)
+    for lines in llm.SPOKEN_LINES.values():
+        assert lines.keys() == llm.ENGLISH_LINES.keys()
+        assert not llm.promises_alert(lines["Goodbye"].format(family="Ramesh"), profiles.DEMO)
+    english = llm.system_prompt(profiles.DEMO, main.WELCOME, "en-IN")
+    hindi = llm.system_prompt(profiles.DEMO, main.WELCOME, "hi-IN")
+    assert llm.ENGLISH_LINES["Sleep"] in english and llm.HINDI_LINES["Sleep"] not in english
+    assert llm.HINDI_LINES["Sleep"] in hindi and llm.ENGLISH_LINES["Sleep"] not in hindi
+    for prompt in (english, hindi):
+        assert "{family}" not in prompt and "you are not family" in prompt
+
+
+def test_words_after_a_tool_call_are_kept_apart():
+    clean = llm.SpokenText()
+    clean.next_step()
+    said = clean.feed("Did you eat") + clean.feed("?")
+    clean.next_step()
+    said += clean.feed("(note)") + clean.feed("And") + clean.feed(" the tablet?")
+    assert said == "Did you eat? And the tablet?"
+    assert llm.SpokenText().feed("breakfast?And ली?क्या") == "breakfast? And ली? क्या"
+    clean = llm.SpokenText()
+    assert clean.feed("breakfast?") + clean.feed("And") == "breakfast? And"
+
+
+def _collect(messages, *steps):
+    left = list(steps)
+
+    async def one(system, msgs):
+        text, calls = left.pop(0)
+        if text:
+            yield text
+        yield llm.StepDone(content=[], stop_reason="stop", tool_calls=calls)
+
+    async def run():
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(llm, "_one_step", one)
+            return [i async for i in llm.stream_step("", messages) if isinstance(i, str)], len(left)
+    return asyncio.run(run())
+
+
+def test_an_empty_model_reply_is_asked_again():
+    said = [{"role": "user", "content": "I forgot my tablet."}]
+    assert _collect(said, ("", []), ("Oh dear.", [])) == (["Oh dear."], 0)
+    with pytest.raises(RuntimeError):
+        _collect(said, ("", []), ("", []))
+    # Words, then a tool, then nothing more to add: that is a finished turn.
+    done = said + [{"role": "assistant", "content": [{"type": "text", "text": "Oh dear."}]},
+                   {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]}]
+    assert _collect(done, ("", []), ("extra", [])) == ([], 1)
+
+
+def test_asha_knows_what_day_it_is():
+    prompt = llm.system_prompt(profiles.DEMO, main.WELCOME)
+    assert f"It is now {llm.datetime.now(llm.INDIA):%A}" in prompt
+
+
+def test_hindi_sentences_are_hidden_until_the_call_is_in_hindi(monkeypatch):
+    fake, systems = script((["Okay."], [])), []
+
+    async def spy(system, messages):
+        systems.append(system)
+        async for item in fake(system, messages):
+            yield item
+
+    monkeypatch.setattr(llm, "stream_step", spy)
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
+        for said in ("I'm fine.", "Main theek hoon."):
+            ws.send_text(json.dumps({"type": "prompt", "voicePrompt": said, "last": True}))
+            read_until_last(ws)
+    sleep = llm.HINDI_LINES["Sleep"]
+    assert sleep not in systems[0] and "speak only English" in systems[0]
+    assert sleep in systems[1] and "speak only English" not in systems[1]
