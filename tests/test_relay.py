@@ -554,7 +554,7 @@ def test_speaking_during_the_goodbye_does_not_send_the_summary_twice(monkeypatch
     monkeypatch.setattr(main, "_speech_seconds", lambda text: 0.5)
     first = llm.ToolCall("t1", "end_call", {**END, "summary": "First.", "reason": "caller_said_goodbye"})
     second = llm.ToolCall("t2", "end_call", {**END, "summary": "Second.", "reason": "caller_said_goodbye"})
-    monkeypatch.setattr(llm, "stream_step", script(([], [first]), (["Bye!"], []), ([], [second]), (["Bye!"], [])))
+    monkeypatch.setattr(llm, "stream_step", script(([], [first]), ([], [second])))
     with TestClient(main.app).websocket_connect("/ws") as ws:
         ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
         for said in ("That's all, bye.", "Okay."):
@@ -568,7 +568,7 @@ def test_speaking_during_the_goodbye_does_not_send_the_summary_twice(monkeypatch
 def test_hanging_up_during_the_goodbye_still_sends_the_summary(monkeypatch, sent):
     monkeypatch.setattr(main, "_speech_seconds", lambda text: 30)
     end = llm.ToolCall("t1", "end_call", {**END, "reason": "caller_said_goodbye"})
-    monkeypatch.setattr(llm, "stream_step", script(([], [end]), (["Bye!"], [])))
+    monkeypatch.setattr(llm, "stream_step", script(([], [end])))
     with TestClient(main.app) as client:
         with client.websocket_connect("/ws") as ws:
             ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
@@ -824,6 +824,54 @@ def test_the_model_is_told_what_it_already_asked():
 def test_only_mistaken_alerts_are_questioned(category, severity, said, sent_ok):
     alert = {"category": category, "severity": severity, "summary": "x"}
     assert (llm.flag_refusal(alert, [said]) is None) is sent_ok
+
+
+@pytest.mark.parametrize("heard, kept", [("", []), ("Have you", ["Have you"])])
+def test_a_question_nobody_heard_does_not_count_as_asked(monkeypatch, heard, kept):
+    seen = []
+
+    async def fake(system, messages):
+        seen.append(json.loads(json.dumps(messages)))
+        yield "Have you eaten properly today?"
+        yield llm.StepDone(content=[{"type": "text", "text": "Have you eaten properly today?"}], stop_reason="end_turn")
+
+    monkeypatch.setattr(llm, "stream_step", fake)
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Ya, ya.", "last": True}))
+        read_until_last(ws)
+        ws.send_text(json.dumps({"type": "interrupt", "utteranceUntilInterrupt": heard}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "Ya, ya, ya.", "last": True}))
+        read_until_last(ws)
+    assert [m["content"] for m in seen[1] if m["role"] == "assistant"] == kept
+    assert "interrupted" in seen[1][-1]["content"] and "Ya, ya, ya." in seen[1][-1]["content"]
+    assert llm.asked_note(seen[1]) == ""  # so it will be asked again
+
+
+@pytest.mark.parametrize("language, text, reason, expected", [
+    ("en-IN", [], "caller_said_goodbye", "Ramesh will hear how you're doing. Take good care of yourself. Bye for now."),
+    ("en-IN", [], "someone_else_answered", "Thank you for talking to me. Goodbye."),
+    ("en-IN", ["Take care, goodbye!"], "caller_said_goodbye", "Take care, goodbye!"),
+    ("hi-IN", [], "caller_said_goodbye", "Ramesh को आपका हाल मिल जाएगा। अपना ख़याल रखिए, नमस्ते।"),
+])
+def test_the_goodbye_is_fixed_and_said_once(monkeypatch, sent, language, text, reason, expected):
+    monkeypatch.setattr(main, "_speech_seconds", lambda text: 0)
+    fake = script((text, [llm.ToolCall("t1", "end_call", {**END, "reason": reason})]))
+    monkeypatch.setattr(llm, "stream_step", fake)
+    with TestClient(main.app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA0", "from": "+1", "to": "+2"}))
+        said = "Okay, bye bye." if language == "en-IN" else "बस इतना ही, धन्यवाद।"
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": said, "last": True}))
+        assert "".join(m["token"] for m in read_until_last(ws) if m["type"] == "text") == expected
+        assert json.loads(ws.receive_text())["type"] == "end"
+    assert len(fake.calls) == 1  # the model is not asked to write a goodbye
+
+
+def test_talking_over_a_nudge_keeps_the_question_they_heard():
+    session = main.CallSession(None)
+    session.messages = [{"role": "assistant", "content": "Have you eaten properly today?"}]
+    note = llm.cut_short(session.messages if session.reply_playing else [], "")
+    assert note and session.messages
 
 
 def test_asha_knows_what_day_it_is():

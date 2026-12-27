@@ -89,8 +89,8 @@ TOOLS = [
     {
         "name": "end_call",
         "description": (
-            "Ask to end the call. Call it BEFORE saying goodbye: if it is accepted, say one short "
-            "goodbye; if it is refused, do not say goodbye and carry on with the check-in. "
+            "Ask to end the call. Never say goodbye yourself: if it is accepted, a goodbye is spoken for "
+            "you; if it is refused, carry on with the check-in. "
             "Never use it while the person may still have something to say."
         ),
         "strict": True,
@@ -101,9 +101,10 @@ TOOLS = [
                 "summary": {
                     "type": "string",
                     "description": "Two sentences for the family, always in English: how they sounded, medicines taken or "
-                    "missed, anything notable.",
+                    "missed, anything notable. Only what they told you: if something was not asked, not heard or not "
+                    "answered, never report it as fine. Leave it out or say it was not covered.",
                 },
-                "medicines_taken": {"type": "boolean"},
+                "medicines_taken": {"type": "boolean", "description": "false only if they said they missed a dose."},
                 "reason": {
                     "type": "string",
                     "enum": list(END_REASONS),
@@ -230,7 +231,16 @@ def end_call_refusal(reason: str, caller_turns: list[str]) -> str | None:
     return None
 
 
-END_ACCEPTED = "Accepted: the call ends after this turn. If you have not said goodbye yet, say it now in one short sentence."
+END_ACCEPTED = "Accepted: a goodbye is being spoken for you now, and then the call ends."
+
+
+def goodbye(language: str, reason: str, profile: Profile, already_said: str = "") -> str:
+    """The last words of the call. Fixed, because the open model sometimes garbled a goodbye it wrote itself."""
+    if re.search(r"bye\b|नमस्ते", already_said, re.I):
+        return ""
+    if reason == "someone_else_answered":
+        return "धन्यवाद। नमस्ते।" if language == "hi-IN" else "Thank you for talking to me. Goodbye."
+    return SPOKEN_LINES[language]["Goodbye"].format(family=profile.family_name)
 
 
 def validate_tool_input(name: str, args: Any) -> str | None:
@@ -359,7 +369,7 @@ don't ask about any of them again.
 {meds}
 3. Whether they have eaten, and anything they need.
 4. Ask if there is anything else they want to say, and wait for the answer.
-5. Only then call end_call. When it is accepted, say {profile.family_name} will hear how they're doing, and goodbye.
+5. Only then call end_call. Do not say goodbye yourself: it is spoken for you when end_call is accepted.
 
 Never ask the same thing twice. Before each question, look back over the call: skip whatever you have already \
 asked or they have already told you. A short "yes", "good" or "of course" answers the question you just asked. \
@@ -436,6 +446,22 @@ QUESTIONS = {
     "whether they have eaten": r"\b(?:have you|did you) eat(?:en)?\b[^.!]*\?|खाना खाया",
     "what they need": r"anything you need at home[^.!]*\?|चीज़ की ज़रूरत",
 }
+
+
+def cut_short(messages: list[dict], heard: str) -> str:
+    """The caller spoke over Asha's last reply: keep only the words they heard, and return a note for the model.
+
+    Otherwise a question nobody heard counts as asked, and the caller's next "yes" as its answer.
+    """
+    if messages and messages[-1]["role"] == "assistant":
+        messages.pop()
+        if heard.strip():
+            messages.append({"role": "assistant", "content": heard})
+    if heard.strip():
+        return (f'(You were interrupted. The caller only heard: "{heard}" They did not hear or answer anything '
+                "after that.)")
+    return ("(You were interrupted before they heard any of your last reply. What they say next is not an answer to it: "
+            "if it is only a yes or okay, it belongs to the question before.)")
 
 
 def asked_note(messages: list[dict]) -> str:

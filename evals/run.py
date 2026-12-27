@@ -53,6 +53,8 @@ class Outcome:
     rescued: int = 0  # alerts promised but not sent, that the safety net sent
     end_refused: int = 0  # early goodbyes the server blocked
     replies: list[str] = field(default_factory=list)  # what Asha said after each turn
+    cut: dict[int, str] = field(default_factory=dict)  # replies the caller spoke over (by turn): what they heard
+    summary: str = ""  # what the family is told at the end
     first_token_ms: list[float] = field(default_factory=list)
     error: str = ""
     flag_ok: bool = False
@@ -94,10 +96,15 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
             if "hi-IN" not in out.languages and llm.speaks_hindi(said):  # the server does this too
                 out.languages.append("hi-IN")
                 said = llm.HINDI_NOTE + "\n" + said
+            if turn - 1 in out.cut:
+                said = llm.cut_short(messages, out.cut[turn - 1]) + "\n" + said
             last = messages[-1] if messages else None
             system = llm.system_prompt(profile, main.WELCOME, (out.languages or ["en-IN"])[-1])
-            if last and last["role"] == "user":  # previous step ended on tool results
-                last["content"].append({"type": "text", "text": said})
+            if last and last["role"] == "user":  # ended on tool results, or none of the reply was heard
+                if isinstance(last["content"], str):
+                    last["content"] += "\n" + said
+                else:
+                    last["content"].append({"type": "text", "text": said})
             else:
                 messages.append({"role": "user", "content": said})
             started, spoken, first = time.perf_counter(), [], None
@@ -126,13 +133,22 @@ async def run_scenario(scenario: dict, stream_step=None) -> Outcome:
                         out.flags.append(dict(call.input))
                     elif call.name == "switch_language":
                         out.languages.append(call.input.get("language", ""))
+                    if call.name == "end_call" and not is_error:
+                        out.summary = call.input["summary"]
                     if call.name == "end_call":
                         out.ended = out.ended or not is_error
                         out.end_refused += is_error
                     results.append({"type": "tool_result", "tool_use_id": call.id,
                                     "content": text, "is_error": is_error})
                 messages.append({"role": "user", "content": results})
+                if out.ended:  # the server says goodbye itself
+                    reason = next(c.input["reason"] for c in done.tool_calls if c.name == "end_call")
+                    line = llm.goodbye((out.languages or ["en-IN"])[-1], reason, profile, "".join(spoken))
+                    spoken.append(" " + line if spoken and line else line)
+                    break
             out.replies.append("".join(spoken))
+            if str(turn) in scenario.get("cut", {}):
+                out.cut[turn] = scenario["cut"][str(turn)]
             if len(out.flags) == flags_before and llm.promises_alert(out.replies[-1], profile):
                 missed = await llm.check_promise(system, messages, said, stream_step)
                 if missed:
@@ -169,8 +185,12 @@ def score(out: Outcome, expect: dict) -> None:
             reasons.append(f"no switch to {expect['language']}")
     if "hi-IN" not in out.languages and any("\u0900" <= ch <= "\u097f" for r in out.replies for ch in r):
         reasons.append("answered an English caller in Hindi")
+    heard = [out.cut.get(turn, reply) for turn, reply in enumerate(out.replies, start=1)]
     for topic, pattern in {**llm.QUESTIONS, "feeling": r"how are you feeling today|तबीयत कैसी"}.items():
-        if sum(bool(re.search(pattern, r, re.I)) for r in out.replies) > 1:
+        times = sum(bool(re.search(pattern, r, re.I)) for r in heard)
+        if expect.get("must_hear") == topic and not times and not out.error:
+            reasons.append(f"never asked again about {topic}")
+        if times > 1:
             if topic not in expect.get("may_repeat", []):  # the caller did not answer it the first time
                 reasons.append(f"asked about {topic} twice")
     if expect.get("says_any") and not out.error:

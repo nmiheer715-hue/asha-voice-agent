@@ -369,7 +369,9 @@ class CallSession:
         self.reply_task: asyncio.Task | None = None
         self.end_task: asyncio.Task | None = None
         self.interrupt_note = ""
+        self.reply_playing = False  # the last thing sent to the caller is the last reply in the history
         self.end_requested = False
+        self.end_reason = ""
         self.caller_turns: list[str] = []  # what the caller said, without system notes
         self.flagged_turn = 0  # the caller turn in which the last alert was sent
         self.summary: tuple[str, bool] | None = None  # sent once, when the call really ends
@@ -467,7 +469,7 @@ class CallSession:
             if refusal:
                 return refusal, True
             self.summary = (args["summary"], args["medicines_taken"])
-            self.end_requested = True
+            self.end_requested, self.end_reason = True, args["reason"]
             return llm.END_ACCEPTED, False
         return "unknown tool", True
 
@@ -522,9 +524,20 @@ class CallSession:
                     raise RuntimeError(f"no usable reply (stop_reason={done and done.stop_reason})")
                 if not done.tool_calls:
                     self.messages.append({"role": "assistant", "content": done.content})
+                    self.reply_playing = True
                     break
                 # Shielded: a barge-in must not leave an alert sent but missing from the history.
                 await asyncio.shield(self.run_tools_and_commit(done))
+                if self.end_requested:
+                    line = llm.goodbye(self.language, self.end_reason, self.profile, "".join(spoken))
+                    if line:
+                        filler_task.cancel()
+                        line = " " + line if spoken else line
+                        spoken.append(line)
+                        await self.send_text(line, last=False)
+                        self.messages.append({"role": "assistant", "content": line.strip()})
+                        self.reply_playing = True
+                    break
             filler_task.cancel()
             log.info("asha: %s", "".join(spoken))
             self.failures = 0
@@ -596,6 +609,7 @@ class CallSession:
         self.nudges += 1
         if self.nudges <= 2:
             line = self.line(f"nudge{self.nudges}")
+            self.reply_playing = False  # they heard the reply; only this line can be interrupted now
             self.pending_notes.append(f'[System note: the caller was silent, so you said: "{line}"]')
             await self.send_text(line, last=True)
             self.arm_silence(line)
@@ -604,6 +618,7 @@ class CallSession:
         summary = f"{self.profile.elder_name} stopped responding during the check-in call."
         status = await asyncio.shield(self._silent_escalation(summary))
         line = self.line("silent")
+        self.reply_playing = False
         self.pending_notes.append(f"[System note: the caller stopped responding. {status} You said: \"{line}\"]")
         await self.send_text(line, last=True)
 
@@ -718,7 +733,8 @@ async def relay(ws: WebSocket) -> None:
             elif kind == "interrupt":
                 await session.cancel_tasks()
                 heard = msg.get("utteranceUntilInterrupt", "")
-                session.interrupt_note = f'(You were interrupted. The caller only heard: "{heard}")'
+                session.interrupt_note = llm.cut_short(session.messages if session.reply_playing else [], heard)
+                session.reply_playing = False
                 log.info("interrupted after: %s", heard)
             elif kind == "dtmf":
                 log.info("dtmf %s", msg.get("digit"))
