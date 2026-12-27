@@ -102,6 +102,7 @@ UNANSWERED = {"busy", "no-answer", "failed"}
 async def lifespan(_app: FastAPI):
     for retry_id, phone, attempt, due in alerts.pending_retries():  # saved before a restart
         _spawn(_retry_later(retry_id, phone, attempt, due))
+    _spawn(llm.warm_up("You are a phone assistant."))  # loads the model's library before the first call
     yield
 
 
@@ -721,6 +722,7 @@ async def relay(ws: WebSocket) -> None:
             await ws.close(code=1008)
             return
         session.setup(first)
+        _spawn(llm.warm_up(session.system))  # the greeting is playing now
         while True:
             msg = json.loads(await ws.receive_text())
             kind = msg.get("type")

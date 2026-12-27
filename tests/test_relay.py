@@ -995,6 +995,26 @@ def test_an_english_reply_that_drifts_into_hindi_is_cut(monkeypatch):
     assert "".join(spoken).strip() == done.content[0]["text"] == "I'm calling Ramesh now."
 
 
+def test_warm_up_reads_to_the_end_and_never_raises(monkeypatch):
+    from tests.conftest import real_warm_up
+    seen = []
+
+    async def one(system, messages):
+        for n in (1, 2):
+            seen.append(system)
+            yield "OK"
+
+    async def broken(system, messages):
+        raise RuntimeError("no network")
+        yield
+
+    monkeypatch.setattr(llm, "_one_step", one)
+    asyncio.run(real_warm_up("the prompt"))
+    assert seen == ["the prompt"] * 2
+    monkeypatch.setattr(llm, "_one_step", broken)
+    asyncio.run(real_warm_up("the prompt"))
+
+
 def test_talking_over_a_nudge_keeps_the_question_they_heard():
     session = main.CallSession(None)
     session.messages = [{"role": "assistant", "content": "Have you eaten properly today?"}]

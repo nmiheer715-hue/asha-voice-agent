@@ -5,10 +5,12 @@ LLM_PROVIDER picks the model: "claude" (Anthropic API, default) or "gemini"
 history is always kept in Anthropic's block format; the Gemini path converts it.
 """
 
+import asyncio
 import json
 import logging
 import os
 import re
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -776,12 +778,38 @@ _gemini = None
 def gemini_client():
     global _gemini
     if _gemini is None:
-        from openai import AsyncOpenAI
+        AsyncOpenAI = _patient_client()
 
         # 20 s suits a live call; the eval raises it (GEMINI_TIMEOUT) because free-tier replies can be slow.
         _gemini = AsyncOpenAI(api_key=os.environ["GEMINI_API_KEY"], base_url=GEMINI_BASE_URL,
                               max_retries=1, timeout=float(os.getenv("GEMINI_TIMEOUT", "20")))
     return _gemini
+
+
+def _patient_client():
+    """AsyncOpenAI that keeps its connection open while the caller talks; by default it closes after 5 s."""
+    from functools import partial
+
+    import openai
+
+    limits = type(openai.DEFAULT_CONNECTION_LIMITS)(
+        max_connections=100, max_keepalive_connections=20, keepalive_expiry=300.0)
+    return partial(openai.AsyncOpenAI, http_client=openai.DefaultAsyncHttpxClient(limits=limits))
+
+
+async def warm_up(system: str) -> None:
+    """Load the client, open the connection and send the prompt once, so the first real reply is not slow.
+
+    Runs while the greeting plays. The answer is thrown away, and a failure here must never touch the call.
+    """
+    started = time.perf_counter()
+    try:
+        async with asyncio.timeout(10):
+            async for _ in _one_step(system, [{"role": "user", "content": "[System note: line test. Reply only: OK]"}]):
+                pass  # read to the end: stopping early would close the connection
+        log.info("model ready after %.0f ms", (time.perf_counter() - started) * 1000)
+    except Exception as exc:
+        log.warning("warm-up failed: %s", type(exc).__name__)
 
 
 def _block(b: Any) -> dict:
