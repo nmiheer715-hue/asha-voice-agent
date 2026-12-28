@@ -42,7 +42,7 @@ from app.telephony import conference, say, twiml  # noqa: E402
 log = logging.getLogger("relay")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
-PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")  # e.g. https://abc.ngrok-free.app
+PUBLIC_URL = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/")  # e.g. https://abc.ngrok-free.app
 LANGUAGE = os.getenv("CALL_LANGUAGE", "en-IN")
 WELCOME = os.getenv(
     "WELCOME_GREETING",

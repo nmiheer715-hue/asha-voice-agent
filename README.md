@@ -84,7 +84,7 @@ Results go here once they are measured: red-flag recall and false alarms from th
 
 ## Hosting
 
-Judging needs an always-on server (not ngrok). `Dockerfile` runs one uvicorn worker (live calls are held in memory); `render.yaml` is a Render blueprint with a 1 GB disk at `/data` for the SQLite log and `profiles.json`. An always-on instance and a disk are paid on Render; any host that runs a Docker container with a persistent volume and a public https URL works. After deploying, set `PUBLIC_URL` and point the Twilio number's voice webhook at `https://<host>/voice`.
+Asha needs an always-on server: calls fail if it sleeps. [HOSTING.md](HOSTING.md) has the steps for Render (`render.yaml`, about $7.25 a month plus usage). Any host that runs a Docker container with a persistent volume and a public https URL also works: set `PUBLIC_URL` there and point the Twilio number's voice webhook at `https://<host>/voice`. Run one worker only, because live calls are held in memory.
 
 ## Data handling
 

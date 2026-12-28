@@ -1,31 +1,37 @@
-# Render blueprint (render.com). Not deployed yet: creating it needs a Render account,
-# and the persistent disk (for the SQLite log and data/profiles.json) needs a paid plan.
+# Render blueprint (render.com). Steps: HOSTING.md
 services:
   - type: web
     name: asha-voice
     runtime: docker
-    plan: starter            # always on; free instances sleep, which breaks judge calls
+    plan: 0.5c-512mb         # the smallest always-on plan; free instances sleep, which breaks calls
+    region: virginia         # near Twilio's US servers; can't be changed later
+    autoDeployTrigger: "off" # a deploy restarts the server and would cut off live calls
     healthCheckPath: /health
-    disk:
+    disk:                    # call history and saved retries (SQLite)
       name: asha-data
       mountPath: /data
       sizeGB: 1
     envVars:
-      - key: PUBLIC_URL
-        sync: false          # https://<service>.onrender.com
+      # Typed into Render when the blueprint is created, never stored here.
       - key: TWILIO_ACCOUNT_SID
         sync: false
       - key: TWILIO_AUTH_TOKEN
         sync: false
       - key: TWILIO_NUMBER
         sync: false
-      - key: ANTHROPIC_API_KEY
+      - key: GROQ_API_KEY
         sync: false
       - key: ADMIN_TOKEN
         generateValue: true
-      - key: JUDGE_CODE
-        sync: false
-      - key: CLAUDE_MODEL
-        value: claude-opus-5-5
-      - key: CLAUDE_EFFORT
+      # The model setup the practice calls were run on.
+      - key: LLM_PROVIDER
+        value: groq
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_REASONING
         value: low
+      # A Render "secret file", because it holds real phone numbers.
+      - key: PROFILES_PATH
+        value: /etc/secrets/profiles.json
+      # PUBLIC_URL isn't needed: the app uses the address Render gives it.
+      # JUDGE_CODE is left out, so /try stays closed until you add it in Render.

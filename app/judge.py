@@ -24,7 +24,7 @@ from app import alerts, profiles, telephony
 log = logging.getLogger("judge")
 router = APIRouter()
 
-PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
+PUBLIC_URL = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/")
 JUDGE_CODE = os.getenv("JUDGE_CODE", "")  # shared with judges in the submission; empty = page closed
 ALLOWED_PREFIXES = tuple(p.strip() for p in os.getenv("JUDGE_ALLOWED_PREFIXES", "+1").split(",") if p.strip())
 BLOCKED_PREFIXES = ("+1900", "+1976")  # US premium-rate numbers
