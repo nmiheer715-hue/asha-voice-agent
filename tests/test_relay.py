@@ -1165,3 +1165,9 @@ def test_hindi_sentences_are_hidden_until_the_call_is_in_hindi(monkeypatch):
     sleep = llm.HINDI_LINES["Sleep"]
     assert sleep not in systems[0] and "speak only English" in systems[0]
     assert sleep in systems[1] and "speak only English" not in systems[1]
+
+
+def test_settings_pasted_with_a_line_break_still_work():
+    env = {"TWILIO_AUTH_TOKEN": "abc\n", "GROQ_API_KEY": " gsk_x \r\n", "OTHER": "left alone\n"}
+    main._tidy_settings(env)
+    assert env == {"TWILIO_AUTH_TOKEN": "abc", "GROQ_API_KEY": "gsk_x", "OTHER": "left alone\n"}

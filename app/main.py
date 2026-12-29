@@ -36,6 +36,19 @@ from fastapi.responses import Response
 
 load_dotenv()
 
+_OUR_SETTINGS = ("TWILIO_", "GROQ_", "GEMINI_", "XAI_", "ANTHROPIC_", "CLAUDE_", "LLM_", "ADMIN_", "JUDGE_",
+                 "PUBLIC_", "PROFILES_")
+
+
+def _tidy_settings(env) -> None:
+    """Drop stray spaces and line breaks: one pasted after the auth token made us refuse every Twilio request."""
+    for name in list(env):
+        if name.startswith(_OUR_SETTINGS) and env[name] != env[name].strip():
+            env[name] = env[name].strip()
+
+
+_tidy_settings(os.environ)
+
 from app import alerts, judge, llm, profiles, telephony  # noqa: E402  (needs env loaded first)
 from app.telephony import conference, say, twiml  # noqa: E402
 
