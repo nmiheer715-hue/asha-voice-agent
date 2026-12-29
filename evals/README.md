@@ -24,6 +24,26 @@ $env:GEMINI_MODEL="gemini-3.6-flash"; $env:GEMINI_TIMEOUT="90"
 
 Only scenarios that hit API errors are rerun; scored ones are kept. `--repeat 3` needs several days on the free tier. Free-tier replies were slow (10 to 16 s for a short answer), so its timing numbers say nothing about a live call.
 
+### On Grok (xAI)
+
+Put `XAI_API_KEY` in `.env` and choose Grok for one run without touching `LLM_PROVIDER` in `.env`:
+
+```powershell
+$env:LLM_PROVIDER="grok"; .venv\Scripts\python.exe -m evals.run
+```
+
+It is a paid API (no free-tier pacing), so all 20 scenarios run in one go for a few US cents. The default model, `grok-4.20-0309-non-reasoning`, answers without thinking first, so its first-token time is a fair guide to a live call. Change it with `XAI_MODEL`.
+
+### On Groq (free tier)
+
+Groq (not Grok) hosts open models on fast chips. Put `GROQ_API_KEY` (starts with `gsk_`) in `.env`, then:
+
+```powershell
+$env:LLM_PROVIDER="groq"; .venv\Scripts\python.exe -m evals.run
+```
+
+The default model is `qwen/qwen3.8-27b` with reasoning off. The free tier allows about 8K tokens a minute and 100 requests a day, so the run is paced to 3 requests a minute (about 15 minutes for all 20).
+
 ## 2. Real phone calls (once the Twilio number works)
 
 Run the same scenarios out loud on real calls, about 20 in total, and add one row per call to `call-log.csv`:

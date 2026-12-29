@@ -15,7 +15,7 @@ Usage (from the repo root; this calls the Claude API and costs a little):
   .venv\\Scripts\\python.exe -m evals.run --only fall-bathroom --repeat 3
   .venv\\Scripts\\python.exe -m evals.run --list       # show scenarios, no API calls
   .venv\\Scripts\\python.exe -m evals.run --rpm 8      # pace requests for a free tier
-LLM_PROVIDER in .env picks the model (claude or gemini), as for live calls.
+LLM_PROVIDER in .env picks the model (claude, gemini, grok or groq), as for live calls.
   .venv\\Scripts\\python.exe -m evals.run --resume evals/results/<stamp>.json   # rerun only errored ones
   .venv\\Scripts\\python.exe -m evals.run --resume latest   # newest report from the same model
 Results are written to evals/results/<timestamp>.md and .json. A run stops early when the
@@ -323,7 +323,7 @@ def main_cli() -> None:
     parser.add_argument("--resume", help="a results .json, or 'latest' (newest for this model): "
                                           "keep its scored outcomes, rerun the rest")
     parser.add_argument("--rpm", type=float, default=None,
-                        help="max model requests per minute (default: 8 for gemini, unlimited for claude)")
+                        help="max model requests per minute (default: 8 for gemini, 3 for groq, unlimited otherwise)")
     args = parser.parse_args()
     scenarios = json.loads((HERE / "scenarios.json").read_text(encoding="utf-8"))
     if args.only:
@@ -344,7 +344,7 @@ def main_cli() -> None:
         print(f"resuming from {args.resume.name}")
         previous = json.loads(args.resume.read_text(encoding="utf-8"))
         if previous.get("model") not in (None, llm.MODEL):
-            raise SystemExit(f"{args.resume} was run on {previous['model']}, not {llm.MODEL}; set GEMINI_MODEL to match.")
+            raise SystemExit(f"{args.resume} was run on {previous['model']}, not {llm.MODEL}; set GEMINI_MODEL, XAI_MODEL or GROQ_MODEL to match.")
         kept = [Outcome(**o) for o in previous["outcomes"] if not o["error"]]
         done_ids = {o.id for o in kept}
         scenarios = [s for s in scenarios if s["id"] not in done_ids]
@@ -353,7 +353,8 @@ def main_cli() -> None:
             print("ALL DONE: every scenario is already scored for this model.")
             print(json.dumps(summarise(kept), indent=2))
             return
-    rpm = args.rpm if args.rpm is not None else (8 if llm.PROVIDER == "gemini" else 0)
+    # Groq's free tier allows 8K tokens a minute, about 3 of our requests.
+    rpm = args.rpm if args.rpm is not None else {"gemini": 8, "groq": 3}.get(llm.PROVIDER, 0)
     print(f"model {llm.PROVIDER}/{llm.MODEL}, {len(scenarios)} scenarios x {args.repeat}, rpm {rpm or 'unlimited'}",
           flush=True)
     outcomes = kept + asyncio.run(run_all(scenarios, args.repeat, paced(llm.stream_step, rpm)))

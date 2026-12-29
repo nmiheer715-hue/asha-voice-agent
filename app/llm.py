@@ -1,8 +1,10 @@
 """The model for a phone call: the check-in prompt, tools, and one streamed step.
 
-LLM_PROVIDER picks the model: "claude" (Anthropic API, default) or "gemini"
-(Google's OpenAI-compatible endpoint, which has a free tier). The conversation
-history is always kept in Anthropic's block format; the Gemini path converts it.
+LLM_PROVIDER picks the model: "claude" (Anthropic API, default), "gemini"
+(Google's OpenAI-compatible endpoint, which has a free tier), "grok" (xAI, paid) or
+"groq" (Groq's fast open-model hosting, free tier). The last three share one
+OpenAI-compatible code path. The conversation history is always kept in
+Anthropic's block format; the OpenAI-compatible path converts it.
 """
 
 import asyncio
@@ -25,11 +27,29 @@ PROVIDER = os.getenv("LLM_PROVIDER", "claude").lower()
 if PROVIDER == "gemini":
     MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
     EFFORT = os.getenv("GEMINI_REASONING", "low")  # reasoning_effort
+elif PROVIDER == "grok":
+    # A non-reasoning model answers without thinking first: the fastest first word on a call.
+    MODEL = os.getenv("XAI_MODEL", "grok-4.20-0309-non-reasoning")
+    # Empty: send no reasoning_effort (non-reasoning models don't take it).
+    EFFORT = os.getenv("XAI_REASONING", "")
+elif PROVIDER == "groq":
+    # Qwen on Groq can call two tools in one turn (switch_language with flag_red_alert);
+    # "none" turns its reasoning off for a fast first word.
+    MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+    EFFORT = os.getenv("GROQ_REASONING", "none")
 else:
     MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5")
     # Voice needs a fast first token; "low" effort keeps thinking short.
     EFFORT = os.getenv("CLAUDE_EFFORT", "low")
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+XAI_BASE_URL = "https://api.x.ai/v1"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+# provider -> (API key variable, base URL, timeout variable)
+OPENAI_COMPATIBLE = {
+    "gemini": ("GEMINI_API_KEY", GEMINI_BASE_URL, "GEMINI_TIMEOUT"),
+    "grok": ("XAI_API_KEY", XAI_BASE_URL, "XAI_TIMEOUT"),
+    "groq": ("GROQ_API_KEY", GROQ_BASE_URL, "GROQ_TIMEOUT"),
+}
 
 # Low: at the usual 1.0 the open model now and then garbled a goodbye or alerted the family about good news.
 TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "1" if PROVIDER == "gemini" else "0.3"))
@@ -774,7 +794,7 @@ async def stream_step(system: str, messages: list[dict]) -> AsyncIterator[str | 
 
 
 async def _one_step(system: str, messages: list[dict]) -> AsyncIterator[str | StepDone]:
-    step = _gemini_step if PROVIDER == "gemini" else _claude_step
+    step = _openai_step if PROVIDER in OPENAI_COMPATIBLE else _claude_step
     async for item in step(system, messages):
         yield item
 
@@ -859,20 +879,21 @@ def unclear_alert(heard: str) -> ToolCall:
     })
 
 
-# --- Gemini (OpenAI-compatible endpoint) ---------------------------------------
+# --- Gemini and Grok (OpenAI-compatible endpoints) ------------------------------
 
-_gemini = None
+_openai = None
 
 
-def gemini_client():
-    global _gemini
-    if _gemini is None:
+def openai_client():
+    global _openai
+    if _openai is None:
         AsyncOpenAI = _patient_client()
 
-        # 20 s suits a live call; the eval raises it (GEMINI_TIMEOUT) because free-tier replies can be slow.
-        _gemini = AsyncOpenAI(api_key=os.environ["GEMINI_API_KEY"], base_url=GEMINI_BASE_URL,
-                              max_retries=1, timeout=float(os.getenv("GEMINI_TIMEOUT", "20")))
-    return _gemini
+        key_var, base_url, timeout_var = OPENAI_COMPATIBLE[PROVIDER]
+        # 20 s suits a live call; the eval can raise it because free-tier replies can be slow.
+        _openai = AsyncOpenAI(api_key=os.environ[key_var], base_url=base_url, max_retries=1,
+                              timeout=float(os.getenv(timeout_var, "20")))
+    return _openai
 
 
 def _patient_client():
@@ -949,14 +970,15 @@ OPENAI_TOOLS = [
 ]
 
 
-async def _gemini_step(system: str, messages: list[dict]) -> AsyncIterator[str | StepDone]:
-    stream = await gemini_client().chat.completions.create(
+async def _openai_step(system: str, messages: list[dict]) -> AsyncIterator[str | StepDone]:
+    extra = {"reasoning_effort": EFFORT} if EFFORT else {}
+    stream = await openai_client().chat.completions.create(
         model=MODEL,
         messages=to_openai_messages(system, messages),
         tools=OPENAI_TOOLS,
-        reasoning_effort=EFFORT,
         stream=True,
         temperature=TEMPERATURE,
+        **extra,
     )
     text: list[str] = []
     partial: dict[int, dict] = {}  # tool calls arrive in pieces, keyed by index

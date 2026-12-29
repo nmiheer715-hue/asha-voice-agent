@@ -38,7 +38,7 @@ class FakeCompletions:
 
 def use_fake(monkeypatch, chunks):
     completions = FakeCompletions(chunks)
-    monkeypatch.setattr(llm, "gemini_client", lambda: NS(chat=NS(completions=completions)))
+    monkeypatch.setattr(llm, "openai_client", lambda: NS(chat=NS(completions=completions)))
     monkeypatch.setattr(llm, "PROVIDER", "gemini")
     return completions
 
@@ -129,3 +129,38 @@ def test_paced_does_not_retry_other_errors():
 
     with pytest.raises(RuntimeError):
         asyncio.run(collect(run.paced(broken, rpm=0)("s", [])))
+
+
+def test_grok_uses_the_same_path_without_reasoning_effort(monkeypatch):
+    fake = use_fake(monkeypatch, [chunk("Namaste."), chunk(finish="stop")])
+    monkeypatch.setattr(llm, "PROVIDER", "grok")
+    monkeypatch.setattr(llm, "EFFORT", "")
+    done = asyncio.run(collect(llm.stream_step("sys", [{"role": "user", "content": "hi"}])))[-1]
+    assert done.content == [{"type": "text", "text": "Namaste."}]
+    assert "reasoning_effort" not in fake.requests[0]
+
+
+def test_grok_client_uses_xai_key_and_url(monkeypatch):
+    monkeypatch.setattr(llm, "PROVIDER", "grok")
+    monkeypatch.setattr(llm, "_openai", None)
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    c = llm.openai_client()
+    assert str(c.base_url).rstrip("/") == llm.XAI_BASE_URL and c.api_key == "test-key"
+    monkeypatch.setattr(llm, "_openai", None)
+
+
+def test_groq_client_uses_groq_key_and_url(monkeypatch):
+    monkeypatch.setattr(llm, "PROVIDER", "groq")
+    monkeypatch.setattr(llm, "_openai", None)
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    c = llm.openai_client()
+    assert str(c.base_url).rstrip("/") == llm.GROQ_BASE_URL and c.api_key == "test-key"
+    monkeypatch.setattr(llm, "_openai", None)
+
+
+def test_groq_sends_reasoning_none(monkeypatch):
+    fake = use_fake(monkeypatch, [chunk("Hello."), chunk(finish="stop")])
+    monkeypatch.setattr(llm, "PROVIDER", "groq")
+    monkeypatch.setattr(llm, "EFFORT", "none")
+    asyncio.run(collect(llm.stream_step("sys", [{"role": "user", "content": "hi"}])))
+    assert fake.requests[0]["reasoning_effort"] == "none"
